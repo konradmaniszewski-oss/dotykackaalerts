@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 # 1. KONFIGURACJA - wklej tokeny między cudzysłowy (bez os.environ.get!)
 # ==========================================
 DOTYPOS_REFRESH_TOKEN = os.environ.get("DOTYPOS_REFRESH_TOKEN", "WKLEJ_REFRESH_TOKEN")
-DOTYPOS_CLOUD_ID = 323193401
+DOTYPOS_CLOUD_ID = 351348986
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "WKLEJ_TOKEN_BOTA")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-5584204646")
