@@ -7,18 +7,19 @@ import urllib.error
 from datetime import datetime, timedelta, timezone
 
 # ==========================================
-# 1. KONFIGURACJA - wklej tokeny między cudzysłowy (bez os.environ.get!)
+# 1. KONFIGURACJA - tokeny tylko przez zmienne srodowiskowe
 # ==========================================
-DOTYPOS_REFRESH_TOKEN = os.environ.get("DOTYPOS_REFRESH_TOKEN", "WKLEJ_REFRESH_TOKEN")
-DOTYPOS_CLOUD_ID = 351348986
+DOTYPOS_REFRESH_TOKEN = os.environ.get("DOTYPOS_REFRESH_TOKEN", "").strip()
+# Cloud ID z zmiennej srodowiskowej (odporne na redeploy), fallback 351348986
+DOTYPOS_CLOUD_ID = int(os.environ.get("DOTYPOS_CLOUD_ID", "351348986"))
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "WKLEJ_TOKEN_BOTA")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-5584204646")
 
 # Progi alarmowe
 PROG_RABATU_PROCENT = 20.0   # alert gdy rabat > 20%
 PROG_WYPLATY_KW = 100.0      # alert gdy wypłata z kasy > 100 zł
-OKNO_GODZIN = int(os.environ.get("OKNO_GODZIN", "24"))             # przy odpalaniu co kilka minut wystarczy 2
+OKNO_GODZIN = int(os.environ.get("OKNO_GODZIN", "24"))
 LIMIT_STRONY = 100
 MAX_STRON = 20
 DEBUG = False                # True = wypisz przykładowe rekordy i typy operacji kasowych
@@ -28,6 +29,11 @@ os.makedirs(DATA_DIR, exist_ok=True)
 PLIK_HISTORII = os.path.join(DATA_DIR, "wyslane_alerty.json")
 PLIK_CACHE = os.path.join(DATA_DIR, "pozycje_cache.json")
 CACHE_DNI = 7
+
+# Flagi zamowienia Dotypos (bity pola "flags")
+FLAG_CANCELED_PART = 1 << 0   # bit 0 - rachunek podzielony (split), NIE jest stornem
+FLAG_CANCELED_FULL = 1 << 1   # bit 1 - pelne anulowanie rachunku
+FLAG_CANCELLATION = 1 << 2    # bit 2 - anulowanie/korekta
 
 
 def wczytaj_historie():
@@ -64,7 +70,7 @@ def zapisz_cache(cache):
 
 
 def wyslij_telegram(wiadomosc):
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN.strip()}/sendMessage"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     dane = urllib.parse.urlencode({
         "chat_id": TELEGRAM_CHAT_ID,
         "text": wiadomosc,
@@ -87,7 +93,7 @@ def wyslij_i_zapamietaj(wiadomosc, klucz, historia):
 def pobierz_access_token():
     url = "https://api.dotykacka.cz/v2/signin/token"
     headers = {
-        "Authorization": f"User {DOTYPOS_REFRESH_TOKEN.strip()}",
+        "Authorization": f"User {DOTYPOS_REFRESH_TOKEN}",
         "Content-Type": "application/json"
     }
     body = json.dumps({"_cloudId": DOTYPOS_CLOUD_ID}).encode("utf-8")
@@ -194,6 +200,10 @@ def sprawdz_restauracje():
         orders = pobierz_ostatnie("orders", token)
         podglad("orders", orders)
 
+        # Rachunki będące wynikiem podziału (mają _sourceOrderId) — ich
+        # oryginały dostają tylko flagę CANCELED_PART i NIE są stornem.
+        podzielone = {str(o.get("_sourceOrderId")) for o in orders if o.get("_sourceOrderId")}
+
         for order in orders:
             if not czy_swieze(order):
                 continue
@@ -202,8 +212,15 @@ def sprawdz_restauracje():
             kwota = liczba(order.get("totalValueRounded") or order.get("totalValueWithVat"))
             flags = int(liczba(order.get("flags")))
             status = str(order.get("status") or "").lower()
-            czy_anulowany = (bool(order.get("canceledDate")) or (flags & 1 != 0)
-                             or status in ("canceled", "cancelled", "storno"))
+
+            # Pelne storno = CANCELED_FULL (bit 1) lub CANCELLATION (bit 2).
+            # Sam CANCELED_PART (bit 0) oznacza podział rachunku — ignorujemy.
+            czy_anulowany = (
+                (flags & (FLAG_CANCELED_FULL | FLAG_CANCELLATION)) != 0
+                or status in ("canceled", "cancelled", "storno")
+                or (bool(order.get("canceledDate")) and (flags & FLAG_CANCELED_PART) == 0
+                    and (flags & (FLAG_CANCELED_FULL | FLAG_CANCELLATION)) == 0)
+            )
 
             # REGUŁA A: anulowany cały rachunek / zwrot ujemny
             if czy_anulowany and f"order_cancel_{oid}" not in historia:
@@ -239,6 +256,9 @@ def sprawdz_restauracje():
             wartosc = liczba(item.get("totalPriceWithVat"))
             rachunek = item.get("_orderId")
             czy_usunieto = bool(item.get("canceledDate"))
+            # Pozycje "anulowane" przez podział rachunku nie są stornem
+            if str(rachunek) in podzielone:
+                continue
 
             # zapamiętaj ilość aktywnej pozycji (po storno API ją zeruje)
             if not czy_usunieto and ilosc > 0:
@@ -318,6 +338,9 @@ def sprawdz_restauracje():
 
 
 if __name__ == "__main__":
+    if not DOTYPOS_REFRESH_TOKEN:
+        print("BRAK DOTYPOS_REFRESH_TOKEN w zmiennych środowiskowych!", flush=True)
+        raise SystemExit(1)
     # INTERWAL_SEKUND > 0 = działaj w pętli (tryb serwerowy); 0 = jedno uruchomienie
     interwal = int(os.environ.get("INTERWAL_SEKUND", "0"))
     if interwal > 0:
