@@ -87,6 +87,7 @@ class Config:
         self.bot = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
         self.users = {v.strip() for v in os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",") if v.strip()}
+        self.delete_webhook = os.getenv("TELEGRAM_DELETE_WEBHOOK", "1") == "1"
         self.name = os.getenv("RESTAURANT_NAME", "Gospoda Dzikie Fiołki")
         self.interval = max(10, int(os.getenv("INTERWAL_SEKUND", "60")))
         self.discount = money(os.getenv("PROG_RABATU_PROCENT", "5"))
@@ -539,12 +540,26 @@ COMMAND_MENU=[
     {"command":"help","description":"Lista komend"},
 ]
 
+def ensure_polling(telegram, delete_webhook):
+    info=telegram.call("getWebhookInfo",{})
+    if not info.get("url"):
+        return True
+    if not delete_webhook:
+        LOG.error("Telegram: aktywny webhook blokuje getUpdates; automatyczne usuwanie jest wyłączone.")
+        return False
+    telegram.call("deleteWebhook",{"drop_pending_updates":False})
+    if telegram.call("getWebhookInfo",{}).get("url"):
+        raise RuntimeError("Webhook nadal aktywny")
+    LOG.info("Telegram: stary webhook usunięty; oczekujące wiadomości zachowane")
+    return True
+
 def command_worker(c):
     # A separate SQLite connection and polling loop keep commands available
     # even while POS synchronization or alert delivery is busy.
     s=Store(c.directory)
     e=Engine(c,s,None,Telegram(c))
     username=None
+    polling_ready=False
     while True:
         try:
             if username is None:
@@ -553,17 +568,20 @@ def command_worker(c):
                 LOG.info("Telegram: bot @%s, tryb prywatności grupy: %s",
                          username,not info.get("can_read_all_group_messages",False))
                 try:
-                    webhook=e.t.call("getWebhookInfo",{})
-                    if webhook.get("url"):
-                        LOG.error("Telegram: aktywny webhook; getUpdates nie działa. Usuń webhook tylko jeśli ten bot nie korzysta z innej integracji.")
                     e.t.call("setMyCommands",{"commands":COMMAND_MENU,
                              "scope":{"type":"chat","chat_id":int(c.chat)}})
                     LOG.info("Telegram: menu komend zarejestrowane")
                 except Exception as exc:
                     LOG.warning("Telegram: nie udało się zarejestrować menu: %s",getattr(exc,"code",type(exc).__name__))
+            if not polling_ready:
+                polling_ready=ensure_polling(e.t,c.delete_webhook)
+                if not polling_ready:
+                    time.sleep(30)
+                    continue
             e.commands(username)
         except urllib.error.HTTPError as exc:
             if exc.code==409:
+                polling_ready=False
                 LOG.error("Telegram 409: aktywny webhook lub inna instancja bota pobiera getUpdates. Używaj jednej repliki.")
             else:
                 LOG.error("Telegram HTTP %s podczas obsługi komend",exc.code)
