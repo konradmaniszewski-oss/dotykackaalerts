@@ -115,5 +115,25 @@ class BotTest(unittest.TestCase):
         self.e.commands("OurBot")
         self.assertEqual(sent,[])
 
+    def test_remove_stale_webhook_without_dropping_updates(self):
+        from alerty import ensure_polling
+        calls=[]
+        def call(method,data):
+            calls.append((method,data))
+            if method=="getWebhookInfo":
+                return {"url":"https://old.example" if len(calls)==1 else ""}
+            return True
+        self.assertTrue(ensure_polling(SimpleNamespace(call=call),True))
+        self.assertEqual(calls[1],("deleteWebhook",{"drop_pending_updates":False}))
+
+    def test_webhook_opt_out(self):
+        from alerty import ensure_polling
+        calls=[]
+        def call(method,data):
+            calls.append(method)
+            return {"url":"https://old.example"}
+        self.assertFalse(ensure_polling(SimpleNamespace(call=call),False))
+        self.assertEqual(calls,["getWebhookInfo"])
+
 if __name__=="__main__":
     unittest.main()
