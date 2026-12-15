@@ -1,0 +1,95 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from datetime import timedelta
+from alerty import Store, Engine, Config, now, stamp, Dotypos, canceled, structural
+
+class BotTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.s=Store(Path(self.tmp.name))
+        self.c=Config()
+        self.e=Engine(self.c,self.s,None,None)
+        self.t=stamp(now())
+    def tearDown(self):
+        self.s.db.close()
+        self.tmp.cleanup()
+    def order(self, **kw):
+        return dict(id=1,documentType="RECEIPT",versionDate=self.t,created=self.t,paid=False,flags=0,**kw)
+    def item(self, **kw):
+        r=dict(id=2,_orderId=1,versionDate=self.t,created=self.t,quantity=2,unitPriceWithVat=20,billedUnitPriceWithVat=20,totalPriceWithVat=40)
+        r.update(kw)
+        return r
+    def log(self, typ, amount, **kw):
+        return dict(id=3,transactionType=typ,amount=amount,created=self.t,versionDate=self.t,**kw)
+    def kinds(self):
+        return [r["kind"] for r in self.s.db.execute("SELECT kind FROM events")]
+    def apply(self, **batches):
+        with self.s.db:
+            self.e.apply(batches)
+    def test_discount_threshold(self):
+        self.apply(**{"order-items":[self.item(discountPercent=5)]})
+        self.assertNotIn("discount",self.kinds())
+        self.apply(**{"order-items":[self.item(discountPercent=6,billedUnitPriceWithVat=18.8)]})
+        self.assertIn("discount",self.kinds())
+    def test_refund_not_payout(self):
+        self.apply(**{"money-logs":[self.log("REFUND",-150)]})
+        self.assertEqual(self.kinds(),["refund"])
+    def test_register_not_payout(self):
+        self.apply(**{"money-logs":[self.log("REGISTER_CLOSE",-500)]})
+        self.assertEqual(self.kinds(),[])
+    def test_no_description_payout(self):
+        self.apply(**{"money-logs":[self.log("CASH_IN_OUT",-5)]})
+        self.assertEqual(self.kinds(),["cash_out"])
+    def test_split(self):
+        o=self.order()
+        o["flags"]=1
+        o["canceledDate"]=self.t
+        self.apply(orders=[o],**{"order-items":[self.item(canceledDate=self.t)]})
+        self.assertEqual(self.kinds(),[])
+    def test_cancel_group(self):
+        self.apply(orders=[self.order()],**{"order-items":[self.item()]})
+        o=self.order()
+        o["flags"]=2
+        o["canceledDate"]=self.t
+        self.apply(orders=[o],**{"order-items":[self.item(canceledDate=self.t,quantity=0)]})
+        self.assertEqual(self.kinds(),["order_cancel"])
+    def test_quantity(self):
+        self.apply(**{"order-items":[self.item()]})
+        self.apply(**{"order-items":[self.item(quantity=1,totalPriceWithVat=20)]})
+        self.assertEqual(self.kinds(),["quantity_down"])
+    def test_dedup(self):
+        r=self.log("REFUND",-20)
+        self.apply(**{"money-logs":[r]})
+        self.apply(**{"money-logs":[r]})
+        self.assertEqual(self.kinds(),["refund"])
+    def test_outbox_retry(self):
+        self.apply(**{"money-logs":[self.log("REFUND",-20)]})
+        def no(s): raise RuntimeError()
+        with self.assertRaises(RuntimeError):
+            self.s.outbox(SimpleNamespace(send=no))
+        self.assertEqual(self.s.db.execute("SELECT sent FROM events").fetchone()[0],0)
+        msgs=[]
+        self.s.outbox(SimpleNamespace(send=msgs.append))
+        self.assertEqual(len(msgs),1)
+        self.assertEqual(self.s.db.execute("SELECT sent FROM events").fetchone()[0],1)
+    def test_paging(self):
+        api=Dotypos(self.c)
+        api.get=lambda ep,params,missing: {"data":[{}]*100} if params["page"]<=21 else {"data":[{}]}
+        self.assertEqual(len(list(api.pages("orders"))),2101)
+    def test_failed_sync_cursor(self):
+        class API:
+            def changes(self, ep, start):
+                if ep=="money-logs": raise RuntimeError()
+                return []
+        self.e.api=API()
+        with self.assertRaises(RuntimeError): self.e.sync()
+        self.assertIsNone(self.s.meta("checkpoint"))
+    def test_report(self):
+        self.apply(**{"money-logs":[self.log("SALE",100,paymentTypeId=900000001)]})
+        from alerty import TZ
+        report=self.e.report(now().astimezone(TZ).date())
+        self.assertIn("Gotówka: 100.00",report)
+if __name__=="__main__":
+    unittest.main()
