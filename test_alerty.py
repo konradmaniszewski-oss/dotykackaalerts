@@ -91,5 +91,29 @@ class BotTest(unittest.TestCase):
         from alerty import TZ
         report=self.e.report(now().astimezone(TZ).date())
         self.assertIn("Gotówka: 100.00",report)
+    def test_group_command(self):
+        self.c.chat="-100123"
+        self.c.users=set()
+        sent=[]
+        updates=[
+            {"update_id":1,"message":{"chat":{"id":-100123},"from":{"id":11},"text":"/status@OtherBot"}},
+            {"update_id":2,"message":{"chat":{"id":-100124},"from":{"id":11},"text":"/status@OurBot"}},
+            {"update_id":3,"message":{"chat":{"id":-100123},"from":{"id":11},"text":"/status@OurBot","is_topic_message":True,"message_thread_id":9}},
+        ]
+        self.e.t=SimpleNamespace(call=lambda method,data:updates,send=lambda text,thread_id=None:sent.append((text,thread_id)))
+        self.e.commands("OurBot")
+        self.assertEqual(len(sent),1)
+        self.assertEqual(sent[0][1],9)
+        self.assertEqual(self.s.meta("telegram_offset"),"4")
+
+    def test_group_allowlist(self):
+        self.c.chat="-100123"
+        self.c.users={"12"}
+        sent=[]
+        updates=[{"update_id":1,"message":{"chat":{"id":-100123},"from":{"id":11},"text":"/status"}}]
+        self.e.t=SimpleNamespace(call=lambda method,data:updates,send=lambda text,thread_id=None:sent.append(text))
+        self.e.commands("OurBot")
+        self.assertEqual(sent,[])
+
 if __name__=="__main__":
     unittest.main()
