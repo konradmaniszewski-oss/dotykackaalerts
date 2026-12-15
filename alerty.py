@@ -2,6 +2,7 @@
 import os
 import json
 import time
+import threading
 import logging
 import sqlite3
 import urllib.request
@@ -85,7 +86,7 @@ class Config:
         self.refresh = os.getenv("DOTYPOS_REFRESH_TOKEN", "").strip()
         self.bot = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-        self.users = set(os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",")) - {""}
+        self.users = {v.strip() for v in os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",") if v.strip()}
         self.name = os.getenv("RESTAURANT_NAME", "Gospoda Dzikie Fiołki")
         self.interval = max(10, int(os.getenv("INTERWAL_SEKUND", "60")))
         self.discount = money(os.getenv("PROG_RABATU_PROCENT", "5"))
@@ -180,11 +181,14 @@ class Telegram:
             raise RuntimeError("Telegram odrzucił żądanie")
         return result["result"]
 
-    def send(self, text):
+    def send(self, text, thread_id=None):
         # Plain text: no HTML injection from POS notes or names.
         while text:
             part = text[:3900]
-            self.call("sendMessage", {"chat_id": self.cfg.chat, "text": part})
+            payload = {"chat_id": self.cfg.chat, "text": part}
+            if thread_id is not None:
+                payload["message_thread_id"] = thread_id
+            self.call("sendMessage", payload)
             text = text[len(part):]
 
 class Store:
@@ -495,25 +499,79 @@ class Engine:
                         self.s.queue(f"register-close:{t.date()}:{branch}","register_close",now(),0,"",
                                      f"⚠️ Brak potwierdzonego zamknięcia kasy • lokalizacja {branch or 'nieznana'}")
 
-    def commands(self):
+    def commands(self, username):
         offset=int(self.s.meta("telegram_offset","0"))
-        updates=self.t.call("getUpdates",{"offset":offset,"timeout":0,"allowed_updates":["message"]})
+        updates=self.t.call("getUpdates",{"offset":offset,"timeout":10,"allowed_updates":["message"]})
         for u in updates:
             m=u.get("message",{})
             chat=ident(m.get("chat",{}).get("id"))
             user=ident(m.get("from",{}).get("id"))
-            cmd=str(m.get("text","")).split(" ",1)[0].split("@",1)[0]
-            if chat==self.c.chat and (not self.c.users or user in self.c.users):
-                day=now().astimezone(TZ).date()
-                if cmd in ("/dzisiaj","/wczoraj","/storna","/rabaty","/kasa"):
-                    self.t.send(self.report(day-timedelta(days=1) if cmd=="/wczoraj" else day,
-                                             cmd[1:] if cmd in ("/storna","/rabaty","/kasa") else "all"))
-                elif cmd=="/status":
-                    self.t.send(f"Dotykačka: {'błąd synchronizacji' if self.s.meta('failed')=='1' else 'ostatni odczyt'}\n{local_time(self.s.meta('checkpoint'))}")
-                elif cmd in ("/start","/help"):
-                    self.t.send("/dzisiaj /wczoraj /storna /rabaty /kasa /status")
+            text=str(m.get("text","")).strip().split()
+            cmd, _, target=(text[0] if text else "").lower().partition("@")
+            if cmd.startswith("/") and chat==self.c.chat and (not target or target==username.lower()):
+                if self.c.users and user not in self.c.users:
+                    LOG.warning("Telegram: komenda od użytkownika spoza TELEGRAM_ALLOWED_USERS")
+                else:
+                    day=now().astimezone(TZ).date()
+                    response=None
+                    if cmd in ("/dzisiaj","/wczoraj","/storna","/rabaty","/kasa"):
+                        response=self.report(day-timedelta(days=1) if cmd=="/wczoraj" else day,
+                                             cmd[1:] if cmd in ("/storna","/rabaty","/kasa") else "all")
+                    elif cmd=="/status":
+                        response=f"Dotykačka: {'błąd synchronizacji' if self.s.meta('failed')=='1' else 'ostatni odczyt'}\n{local_time(self.s.meta('checkpoint'))}"
+                    elif cmd in ("/start","/help"):
+                        response="/dzisiaj /wczoraj /storna /rabaty /kasa /status"
+                    if response is not None:
+                        self.t.send(response, thread_id=m.get("message_thread_id") if m.get("is_topic_message") else None)
+                        LOG.info("Telegram: obsłużono komendę %s",cmd)
+            elif cmd.startswith("/") and chat!=self.c.chat:
+                LOG.warning("Telegram: komenda z innego czatu niż TELEGRAM_CHAT_ID")
             with self.s.db:
                 self.s.set("telegram_offset",u["update_id"]+1)
+
+COMMAND_MENU=[
+    {"command":"dzisiaj","description":"Raport dzisiejszy"},
+    {"command":"wczoraj","description":"Raport wczorajszy"},
+    {"command":"storna","description":"Dzisiejsze storna"},
+    {"command":"rabaty","description":"Dzisiejsze rabaty"},
+    {"command":"kasa","description":"Operacje kasowe"},
+    {"command":"status","description":"Stan synchronizacji"},
+    {"command":"help","description":"Lista komend"},
+]
+
+def command_worker(c):
+    # A separate SQLite connection and polling loop keep commands available
+    # even while POS synchronization or alert delivery is busy.
+    s=Store(c.directory)
+    e=Engine(c,s,None,Telegram(c))
+    username=None
+    while True:
+        try:
+            if username is None:
+                info=e.t.call("getMe",{})
+                username=info["username"]
+                LOG.info("Telegram: bot @%s, tryb prywatności grupy: %s",
+                         username,not info.get("can_read_all_group_messages",False))
+                try:
+                    webhook=e.t.call("getWebhookInfo",{})
+                    if webhook.get("url"):
+                        LOG.error("Telegram: aktywny webhook; getUpdates nie działa. Usuń webhook tylko jeśli ten bot nie korzysta z innej integracji.")
+                    e.t.call("setMyCommands",{"commands":COMMAND_MENU,
+                             "scope":{"type":"chat","chat_id":int(c.chat)}})
+                    LOG.info("Telegram: menu komend zarejestrowane")
+                except Exception as exc:
+                    LOG.warning("Telegram: nie udało się zarejestrować menu: %s",getattr(exc,"code",type(exc).__name__))
+            e.commands(username)
+        except urllib.error.HTTPError as exc:
+            if exc.code==409:
+                LOG.error("Telegram 409: aktywny webhook lub inna instancja bota pobiera getUpdates. Używaj jednej repliki.")
+            else:
+                LOG.error("Telegram HTTP %s podczas obsługi komend",exc.code)
+            time.sleep(10)
+        except Exception as exc:
+            LOG.error("Telegram: błąd obsługi komend: %s",type(exc).__name__)
+            time.sleep(5)
+
 
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
@@ -521,6 +579,7 @@ def main():
     c.validate()
     s=Store(c.directory)
     e=Engine(c,s,Dotypos(c),Telegram(c))
+    threading.Thread(target=command_worker,args=(c,),daemon=True,name="telegram-commands").start()
     while True:
         try:
             e.sync()
@@ -533,7 +592,6 @@ def main():
                 s.set("failed","1")
         try:
             s.outbox(e.t)
-            e.commands()
         except Exception as exc:
             LOG.error("Telegram niedostępny: %s",type(exc).__name__)
         # Heartbeat tracks loop health separately from upstream availability.
