@@ -1,355 +1,544 @@
+"""Dotykacka Alerts v2: read-only POS monitoring, durable SQLite outbox."""
 import os
 import json
 import time
+import logging
+import sqlite3
 import urllib.request
 import urllib.parse
 import urllib.error
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-# ==========================================
-# 1. KONFIGURACJA - tokeny tylko przez zmienne srodowiskowe
-# ==========================================
-DOTYPOS_REFRESH_TOKEN = os.environ.get("DOTYPOS_REFRESH_TOKEN", "").strip()
-# Cloud ID z zmiennej srodowiskowej (odporne na redeploy), fallback 351348986
-DOTYPOS_CLOUD_ID = int(os.environ.get("DOTYPOS_CLOUD_ID", "351348986"))
+LOG = logging.getLogger("alerts")
+UTC = timezone.utc
+TZ = ZoneInfo("Europe/Warsaw")
+CANCEL = (1 << 1) | (1 << 2)
+SPLIT = 1 | (1 << 4) | (1 << 17) | (1 << 18)
+PAYMENTS = {"900000001": "Gotówka", "900000002": "Karta",
+            "900000009": "Przelew", "900000012": "Rozchód"}
+ENTITIES = ("orders", "order-items", "money-logs")
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-5584204646")
+def now():
+    return datetime.now(UTC)
 
-# Progi alarmowe
-PROG_RABATU_PROCENT = 20.0   # alert gdy rabat > 20%
-PROG_WYPLATY_KW = 100.0      # alert gdy wypłata z kasy > 100 zł
-OKNO_GODZIN = int(os.environ.get("OKNO_GODZIN", "24"))
-LIMIT_STRONY = 100
-MAX_STRON = 20
-DEBUG = False                # True = wypisz przykładowe rekordy i typy operacji kasowych
+def stamp(d):
+    return d.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
-os.makedirs(DATA_DIR, exist_ok=True)
-PLIK_HISTORII = os.path.join(DATA_DIR, "wyslane_alerty.json")
-PLIK_CACHE = os.path.join(DATA_DIR, "pozycje_cache.json")
-CACHE_DNI = 7
-
-# Flagi zamowienia Dotypos (bity pola "flags")
-FLAG_CANCELED_PART = 1 << 0   # bit 0 - rachunek podzielony (split), NIE jest stornem
-FLAG_CANCELED_FULL = 1 << 1   # bit 1 - pelne anulowanie rachunku
-FLAG_CANCELLATION = 1 << 2    # bit 2 - anulowanie/korekta
-
-
-def wczytaj_historie():
-    if os.path.exists(PLIK_HISTORII):
-        try:
-            with open(PLIK_HISTORII, "r", encoding="utf-8") as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
-
-
-def zapisz_historie(historia):
-    with open(PLIK_HISTORII, "w", encoding="utf-8") as f:
-        json.dump(sorted(historia), f)
-
-
-def wczytaj_cache():
-    """Ostatnia znana ilość aktywnych pozycji (po anulowaniu API zeruje ilość)."""
-    if os.path.exists(PLIK_CACHE):
-        try:
-            with open(PLIK_CACHE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
-
-
-def zapisz_cache(cache):
-    granica = (datetime.now(timezone.utc) - timedelta(days=CACHE_DNI)).isoformat()
-    swieze = {k: v for k, v in cache.items() if v.get("t", "") >= granica}
-    with open(PLIK_CACHE, "w", encoding="utf-8") as f:
-        json.dump(swieze, f)
-
-
-def wyslij_telegram(wiadomosc):
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    dane = urllib.parse.urlencode({
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": wiadomosc,
-        "parse_mode": "HTML"
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=dane)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read()
-
-
-def wyslij_i_zapamietaj(wiadomosc, klucz, historia):
-    """Wysyła alert; klucz trafia do historii tylko gdy wysyłka się udała."""
+def dt(v):
     try:
-        wyslij_telegram(wiadomosc)
-        historia.add(klucz)
-    except Exception as e:
-        print(f"Nie udało się wysłać alertu {klucz}: {e}")
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=UTC)
+    except (ValueError, TypeError):
+        return None
 
+def event_time(r):
+    return dt(r.get("versionDate") or r.get("created"))
 
-def pobierz_access_token():
-    url = "https://api.dotykacka.cz/v2/signin/token"
-    headers = {
-        "Authorization": f"User {DOTYPOS_REFRESH_TOKEN}",
-        "Content-Type": "application/json"
-    }
-    body = json.dumps({"_cloudId": DOTYPOS_CLOUD_ID}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+def money(v):
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))["accessToken"]
-    except urllib.error.HTTPError as e:
-        tresc = e.read().decode("utf-8", errors="ignore")
-        print(f"Błąd logowania do Dotypos ({e.code}): {tresc}")
-        raise
+        d = Decimal(str(v))
+        return d if d.is_finite() else Decimal(0)
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal(0)
 
+def fmt(v):
+    return f"{money(v):.2f} zł"
 
-def dotypos_get(endpoint, access_token, params=None, ignoruj_404=False):
-    url = f"https://api.dotykacka.cz/v2/clouds/{DOTYPOS_CLOUD_ID}/{endpoint}"
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404 and ignoruj_404:
-            return {"data": []}  # API zwraca 404, gdy filtr nic nie znalazł
-        tresc = e.read().decode("utf-8", errors="ignore")
-        print(f"Błąd API na {endpoint} ({e.code}): {tresc}")
-        raise
+def ident(v):
+    return str(v) if v is not None else ""
 
+def flags(r):
+    return int(money(r.get("flags")))
 
-def pobierz_ostatnie(endpoint, access_token):
-    """
-    Rekordy z ostatnich OKNO_GODZIN godzin. Najpierw filtr po versionDate
-    (łapie też stare rekordy zmienione dopiero co, np. anulowane pozycje),
-    potem po created, na końcu jedna strona bez filtra.
-    """
-    od = (datetime.now(timezone.utc) - timedelta(hours=OKNO_GODZIN)).strftime(
-        "%Y-%m-%dT%H:%M:%S.000Z")
-    for pole in ("versionDate", "created"):
-        try:
-            wyniki = []
-            for strona in range(1, MAX_STRON + 1):
-                odp = dotypos_get(endpoint, access_token, {
-                    "limit": LIMIT_STRONY,
-                    "page": strona,
-                    "filter": f"{pole}|gteq|{od}",
-                    "sort": pole
-                }, ignoruj_404=True)
-                dane = odp.get("data", [])
-                wyniki.extend(dane)
-                if len(dane) < LIMIT_STRONY:
-                    break
-            return wyniki
-        except urllib.error.HTTPError:
-            print(f"[{endpoint}] filtr po '{pole}' nie zadziałał, próbuję dalej.")
-    odp = dotypos_get(endpoint, access_token, {"limit": LIMIT_STRONY})
-    return odp.get("data", [])
+def canceled(r):
+    return bool(flags(r) & CANCEL or str(r.get("status", "")).lower() == "canceled"
+                and not flags(r) & SPLIT or r.get("canceledDate") and not flags(r) & SPLIT)
 
+def structural(r):
+    return bool(flags(r) & SPLIT and not flags(r) & CANCEL)
 
-def czy_swieze(rekord):
-    data_str = rekord.get("versionDate") or rekord.get("created")
-    if not data_str:
-        return True
-    try:
-        dt = datetime.fromisoformat(str(data_str).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt >= (datetime.now(timezone.utc) - timedelta(hours=OKNO_GODZIN))
-    except Exception:
-        return True
+def num(r, name, fallback=None):
+    v = r.get(name)
+    return money(v if v is not None else fallback)
 
+def value(r):
+    return num(r, "totalValueRounded")
 
-def liczba(v):
-    try:
-        return float(v or 0)
-    except (TypeError, ValueError):
-        return 0.0
+def item_value(r):
+    return num(r, "totalPriceWithVat", num(r, "quantity") * num(r, "billedUnitPriceWithVat", r.get("unitPriceWithVat")))
 
+def discount(r):
+    return max(Decimal(0), num(r, "quantity") * (num(r, "unitPriceWithVat") -
+                 num(r, "billedUnitPriceWithVat", r.get("unitPriceWithVat"))))
 
-def podglad(nazwa, dane):
-    if DEBUG:
-        print(f"--- {nazwa}: {len(dane)} rekordów ---")
-        if dane:
-            print(json.dumps(dane[0], indent=2, ensure_ascii=False))
+def local_time(v):
+    d = dt(v)
+    return d.astimezone(TZ).strftime("%d.%m.%Y %H:%M:%S") if d else "nieznany"
 
+class Config:
+    def __init__(self):
+        self.cloud = os.getenv("DOTYPOS_CLOUD_ID", "").strip()
+        self.refresh = os.getenv("DOTYPOS_REFRESH_TOKEN", "").strip()
+        self.bot = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        self.users = set(os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",")) - {""}
+        self.name = os.getenv("RESTAURANT_NAME", "Gospoda Dzikie Fiołki")
+        self.interval = max(10, int(os.getenv("INTERWAL_SEKUND", "60")))
+        self.discount = money(os.getenv("PROG_RABATU_PROCENT", "5"))
+        self.payout = money(os.getenv("PROG_WYPLATY_KW", "100"))
+        self.daily_discount = money(os.getenv("PROG_RABATOW_DZIEN", "150"))
+        self.late = int(os.getenv("STORNO_PO_MINUTACH", "30"))
+        self.void_count = int(os.getenv("STORNA_NA_GODZINE", "5"))
+        self.report_time = datetime.strptime(os.getenv("REPORT_TIME", "21:30"), "%H:%M").time()
+        close = os.getenv("REGISTER_CLOSE_CHECK_TIME", "").strip()
+        self.close_time = datetime.strptime(close, "%H:%M").time() if close else None
+        self.directory = Path(os.getenv("DATA_DIR", "/data"))
+        self.overlap = timedelta(minutes=10)
+        self.bootstrap = timedelta(hours=int(os.getenv("INITIAL_LOOKBACK_HOURS", "48")))
+        self.alert_history = os.getenv("ALERT_HISTORY", "0") == "1"
 
-def sprawdz_restauracje():
-    historia = wczytaj_historie()
-    cache = wczytaj_cache()
-    try:
-        token = pobierz_access_token()
+    def validate(self):
+        if not all((self.cloud, self.refresh, self.bot, self.chat)):
+            raise ValueError("Ustaw DOTYPOS_CLOUD_ID, DOTYPOS_REFRESH_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID")
 
-        # 1. Mapa pracowników
-        pracownicy = {}
-        try:
-            for e in dotypos_get("employees", token, {"limit": 100}).get("data", []):
-                pracownicy[str(e.get("id"))] = e.get("name") or e.get("fullName") or "Nieznany"
-        except Exception:
-            pass
-
-        def kto(rekord):
-            return pracownicy.get(str(rekord.get("_employeeId")), "Brak przypisania")
-
-        # 2. Rachunki
-        orders = pobierz_ostatnie("orders", token)
-        podglad("orders", orders)
-
-        # Rachunki będące wynikiem podziału (mają _sourceOrderId) — ich
-        # oryginały dostają tylko flagę CANCELED_PART i NIE są stornem.
-        podzielone = {str(o.get("_sourceOrderId")) for o in orders if o.get("_sourceOrderId")}
-
-        for order in orders:
-            if not czy_swieze(order):
-                continue
-
-            oid = str(order.get("id"))
-            kwota = liczba(order.get("totalValueRounded") or order.get("totalValueWithVat"))
-            flags = int(liczba(order.get("flags")))
-            status = str(order.get("status") or "").lower()
-
-            # Pelne storno = CANCELED_FULL (bit 1) lub CANCELLATION (bit 2).
-            # Sam CANCELED_PART (bit 0) oznacza podział rachunku — ignorujemy.
-            czy_anulowany = (
-                (flags & (FLAG_CANCELED_FULL | FLAG_CANCELLATION)) != 0
-                or status in ("canceled", "cancelled", "storno")
-                or (bool(order.get("canceledDate")) and (flags & FLAG_CANCELED_PART) == 0
-                    and (flags & (FLAG_CANCELED_FULL | FLAG_CANCELLATION)) == 0)
-            )
-
-            # REGUŁA A: anulowany cały rachunek / zwrot ujemny
-            if czy_anulowany and f"order_cancel_{oid}" not in historia:
-                msg = (
-                    f"🚨 <b>ANULOWANY RACHUNEK (STORNO)</b>\n"
-                    f"• Rachunek ID: <code>{oid}</code>\n"
-                    f"• Kwota: <b>{kwota:.2f} zł</b>\n"
-                    f"• Pracownik: {kto(order)}"
-                )
-                wyslij_i_zapamietaj(msg, f"order_cancel_{oid}", historia)
-
-            elif kwota < 0 and f"order_refund_{oid}" not in historia:
-                msg = (
-                    f"💸 <b>ZWROT GOTÓWKOWY / KOREKTA</b>\n"
-                    f"• Rachunek ID: <code>{oid}</code>\n"
-                    f"• Kwota zwrotu: <b>{kwota:.2f} zł</b>\n"
-                    f"• Pracownik: {kto(order)}"
-                )
-                wyslij_i_zapamietaj(msg, f"order_refund_{oid}", historia)
-
-        # 3. Pozycje na rachunkach
-        items = pobierz_ostatnie("order-items", token)
-        podglad("order-items", items)
-
-        for item in items:
-            if not czy_swieze(item):
-                continue
-
-            iid = str(item.get("id"))
-            nazwa = item.get("name") or "Nieznana pozycja"
-            ilosc = liczba(item.get("quantity"))
-            cena_jedn = liczba(item.get("unitPriceWithVat"))
-            wartosc = liczba(item.get("totalPriceWithVat"))
-            rachunek = item.get("_orderId")
-            czy_usunieto = bool(item.get("canceledDate"))
-            # Pozycje "anulowane" przez podział rachunku nie są stornem
-            if str(rachunek) in podzielone:
-                continue
-
-            # zapamiętaj ilość aktywnej pozycji (po storno API ją zeruje)
-            if not czy_usunieto and ilosc > 0:
-                cache[iid] = {"q": ilosc, "t": datetime.now(timezone.utc).isoformat()}
-
-            # REGUŁA B: storno (canceledDate) lub zwrot (ilość < 0) pozycji
-            if (czy_usunieto or ilosc < 0) and f"item_void_{iid}" not in historia:
-                typ = "ZWROT POZYCJI" if ilosc < 0 else "STORNO POZYCJI"
-                ile = abs(ilosc) if ilosc < 0 else liczba(cache.get(iid, {}).get("q"))
-                if ile > 0:
-                    opis = (
-                        f"• Pozycja: <b>{nazwa}</b> (x{ile:g})\n"
-                        f"• Wartość: <b>{ile * cena_jedn:.2f} zł</b>\n"
-                    )
-                else:
-                    opis = (
-                        f"• Pozycja: <b>{nazwa}</b> (ilość nieznana)\n"
-                        f"• Cena jednostkowa: <b>{cena_jedn:.2f} zł</b>\n"
-                    )
-                msg = (
-                    f"⚠️ <b>{typ}</b>\n"
-                    f"{opis}"
-                    f"• Rachunek ID: <code>{rachunek}</code>\n"
-                    f"• Pracownik: {kto(item)}"
-                )
-                wyslij_i_zapamietaj(msg, f"item_void_{iid}", historia)
-
-            # REGUŁA C: wysoki rabat (pole discountPercent)
-            rabat = liczba(item.get("discountPercent"))
-            if not czy_usunieto and ilosc > 0 and rabat > PROG_RABATU_PROCENT \
-                    and f"item_disc_{iid}" not in historia:
-                msg = (
-                    f"🏷️ <b>WYSOKI RABAT ({rabat:.1f}%)</b>\n"
-                    f"• Pozycja: <b>{nazwa}</b> (x{ilosc:g})\n"
-                    f"• Wartość po rabacie: <b>{wartosc:.2f} zł</b>\n"
-                    f"• Pracownik: {kto(item)}"
-                )
-                wyslij_i_zapamietaj(msg, f"item_disc_{iid}", historia)
-
-        # 4. Operacje kasowe (wypłaty)
-        try:
-            logs = pobierz_ostatnie("money-logs", token)
-            podglad("money-logs", logs)
-            if DEBUG:
-                print("Typy operacji kasowych:", sorted({str(l.get('transactionType')) for l in logs}))
-
-            for log in logs:
-                if not czy_swieze(log):
-                    continue
-                typ = str(log.get("transactionType") or "")
-                if typ in ("REGISTER_OPEN", "REGISTER_CLOSE"):
-                    continue
-
-                lid = str(log.get("id"))
-                kwota_log = liczba(log.get("amount"))
-                powod = log.get("note") or "Brak opisu"
-                wyplata = kwota_log < 0 or any(
-                    s in typ.upper() for s in ("WITHDRAW", "CASH_OUT", "PAYOUT", "EXPENSE"))
-
-                # REGUŁA D: wypłata z kasy powyżej progu
-                if wyplata and abs(kwota_log) > PROG_WYPLATY_KW \
-                        and f"cash_out_{lid}" not in historia:
-                    msg = (
-                        f"💰 <b>WYPŁATA Z KASY (KW)</b>\n"
-                        f"• Kwota: <b>{abs(kwota_log):.2f} zł</b>\n"
-                        f"• Typ: {typ}\n"
-                        f"• Powód: {powod}\n"
-                        f"• Pracownik: {kto(log)}"
-                    )
-                    wyslij_i_zapamietaj(msg, f"cash_out_{lid}", historia)
-        except Exception as e:
-            print(f"Nie udało się sprawdzić money-logs: {e}")
-
-    finally:
-        zapisz_historie(historia)
-        zapisz_cache(cache)
-
-
-if __name__ == "__main__":
-    if not DOTYPOS_REFRESH_TOKEN:
-        print("BRAK DOTYPOS_REFRESH_TOKEN w zmiennych środowiskowych!", flush=True)
-        raise SystemExit(1)
-    # INTERWAL_SEKUND > 0 = działaj w pętli (tryb serwerowy); 0 = jedno uruchomienie
-    interwal = int(os.environ.get("INTERWAL_SEKUND", "0"))
-    if interwal > 0:
-        print(f"Start: sprawdzanie co {interwal} s", flush=True)
-        while True:
+class Http:
+    def request(self, url, method="GET", headers=None, data=None, missing=False, retry=True):
+        for attempt in range(4 if retry else 1):
             try:
-                sprawdz_restauracje()
-            except Exception as e:
-                print(f"Błąd w przebiegu: {e}", flush=True)
-            time.sleep(interwal)
-    else:
-        sprawdz_restauracje()
+                body = json.dumps(data).encode() if data is not None else None
+                req = urllib.request.Request(url, data=body, method=method,
+                        headers={"Content-Type": "application/json", **(headers or {})})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return json.load(resp)
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and missing:
+                    return None
+                if e.code not in (429, 500, 502, 503, 504) or attempt == 3 or not retry:
+                    raise
+                delay = e.headers.get("Retry-After")
+                time.sleep(min(60, int(delay)) if delay and delay.isdigit() else 2 ** attempt)
+            except (OSError, TimeoutError):
+                if attempt == 3 or not retry:
+                    raise
+                time.sleep(2 ** attempt)
+
+class Dotypos:
+    def __init__(self, cfg, http=None):
+        self.cfg, self.http = cfg, http or Http()
+        self.token, self.expires = "", 0
+        self.base = "https://api.dotykacka.cz/v2/"
+
+    def auth(self):
+        if not self.token or time.monotonic() >= self.expires:
+            r = self.http.request(self.base + "signin/token", "POST",
+                    {"Authorization": "User " + self.cfg.refresh}, {"_cloudId": int(self.cfg.cloud)})
+            self.token = r["accessToken"]
+            self.expires = time.monotonic() + 240
+        return self.token
+
+    def get(self, endpoint, params=None, missing=False):
+        url = self.base + "clouds/" + self.cfg.cloud + "/" + endpoint
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        for attempt in range(2):
+            try:
+                return self.http.request(url, headers={"Authorization": "Bearer " + self.auth()}, missing=missing)
+            except urllib.error.HTTPError as e:
+                if e.code != 401 or attempt:
+                    raise
+                self.token = ""
+
+    def pages(self, endpoint, params=None):
+        page = 1
+        while True:
+            resp = self.get(endpoint, {**(params or {}), "limit": 100, "page": page}, missing=True)
+            if resp is None:
+                break
+            if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+                raise ValueError("Nieprawidłowy format strony: " + endpoint)
+            data = resp["data"]
+            yield from data
+            if len(data) < 100:
+                break
+            page += 1
+
+    def changes(self, ep, start):
+        return list(self.pages(ep, {"filter": "versionDate|gteq|" + stamp(start), "sort": "versionDate"}))
+
+class Telegram:
+    def __init__(self, cfg, http=None):
+        self.cfg, self.http = cfg, http or Http()
+
+    def call(self, method, data):
+        result = self.http.request("https://api.telegram.org/bot" + self.cfg.bot + "/" + method,
+                                   "POST", data=data, retry=method != "sendMessage")
+        if not result.get("ok"):
+            raise RuntimeError("Telegram odrzucił żądanie")
+        return result["result"]
+
+    def send(self, text):
+        # Plain text: no HTML injection from POS notes or names.
+        while text:
+            part = text[:3900]
+            self.call("sendMessage", {"chat_id": self.cfg.chat, "text": part})
+            text = text[len(part):]
+
+class Store:
+    def __init__(self, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(directory / "alerts.sqlite3", timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS records(ep TEXT,id TEXT, data TEXT NOT NULL,
+            PRIMARY KEY(ep,id));
+        CREATE TABLE IF NOT EXISTS events(k TEXT PRIMARY KEY, kind TEXT NOT NULL,
+            occurred TEXT NOT NULL, amount TEXT NOT NULL, employee TEXT NOT NULL, message TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0);
+        """)
+        self.migrate(directory)
+
+    def migrate(self, directory):
+        if self.meta("legacy_migrated"):
+            return
+        with self.db:
+            history = directory / "wyslane_alerty.json"
+            if history.exists():
+                # Only use exact known legacy keys to avoid old duplicate alerts.
+                for k in json.loads(history.read_text(encoding="utf-8")):
+                    self.queue("legacy:" + k, "legacy", now(), 0, "", "", sent=1)
+            cache = directory / "pozycje_cache.json"
+            if cache.exists():
+                for k,v in json.loads(cache.read_text(encoding="utf-8")).items():
+                    self.put("legacy-quantity", k, v)
+            self.set("legacy_migrated", "1")
+
+    def meta(self,k,default=None):
+        r = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+        return r[0] if r else default
+
+    def set(self,k,v):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (k,str(v)))
+
+    def put(self,ep,k,r):
+        self.db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?)", (ep,str(k),json.dumps(r,ensure_ascii=False)))
+
+    def get(self,ep,k):
+        r = self.db.execute("SELECT data FROM records WHERE ep=? AND id=?", (ep,str(k))).fetchone()
+        return json.loads(r[0]) if r else {}
+
+    def all(self,ep):
+        return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM records WHERE ep=?", (ep,))]
+
+    def queue(self,key,kind,when,amount,employee,message,sent=0):
+        self.db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?,?)",
+                        (key,kind,stamp(when),str(amount),employee,message,sent))
+
+    def outbox(self, telegram):
+        for r in self.db.execute("SELECT k,message FROM events WHERE sent=0 ORDER BY rowid").fetchall():
+            telegram.send(r["message"])
+            with self.db:
+                self.db.execute("UPDATE events SET sent=1 WHERE k=?", (r["k"],))
+
+    def events(self,start,end):
+        return self.db.execute("SELECT * FROM events WHERE occurred>=? AND occurred<? ORDER BY occurred",
+                               (stamp(start),stamp(end))).fetchall()
+
+class Engine:
+    def __init__(self,cfg,store,api,telegram):
+        self.c,self.s,self.api,self.t=cfg,store,api,telegram
+
+    def name(self,ep,k):
+        r=self.s.get(ep,ident(k))
+        return r.get("name") or r.get("fullName") or (str(k) if k else "nieznany")
+
+    def order(self,r):
+        return self.s.get("orders",r.get("_orderId"))
+
+    def payment_names(self,oid):
+        return ", ".join(sorted({PAYMENTS.get(ident(l.get("paymentTypeId")), "Inna metoda")
+            for l in self.s.all("money-logs") if ident(l.get("_orderId"))==ident(oid)
+            and l.get("transactionType") in ("SALE","REFUND")})) or "nieznana"
+
+    def emit(self,kind,r,title,amount=0,extra="",order=None,key=None,when=None,legacy=None,quiet=False):
+        when=when or event_time(r) or now()
+        eid=ident(r.get("_employeeId"))
+        o=order if order is not None else r
+        oid=ident(o.get("id") or r.get("_orderId"))
+        msg=(f"{title}\n📍 {self.c.name}\n🕒 {local_time(stamp(when))}\n"
+             f"👤 Pracownik przypisany: {self.name('employees',eid)}\n")
+        if oid:
+            msg+=f"🧾 Rachunek: {o.get('documentNumber') or oid}\n"
+        if o.get("_tableId"):
+            msg+=f"🪑 Stolik: {self.name('tables',o['_tableId'])}\n"
+        if extra:
+            msg+=extra+"\n"
+        if r.get("note"):
+            msg+="Powód/notatka: "+str(r["note"])
+        if legacy and self.s.db.execute("SELECT 1 FROM events WHERE k=?",("legacy:"+legacy,)).fetchone():
+            quiet=True
+        self.s.queue(key or f"{kind}:{r['id']}:{stamp(when)}",kind,when,amount,eid,msg,sent=int(quiet))
+
+    def apply(self,batches,quiet=False):
+        previous={}
+        for ep,records in batches.items():
+            for r in records:
+                if not ident(r.get("id")):
+                    raise ValueError("Brak ID rekordu")
+                old=self.s.get(ep,r["id"])
+                a,b=event_time(old),event_time(r)
+                if a and b and b<a:
+                    continue
+                previous[(ep,ident(r["id"]))]=old
+                self.s.put(ep,r["id"],r)
+        for ep,records in batches.items():
+            for r in records:
+                old=previous.get((ep,ident(r["id"])))
+                if old is None or old==r:
+                    continue
+                if ep=="orders":
+                    self.check_order(r,old,quiet)
+                elif ep=="order-items":
+                    self.check_item(r,old,quiet)
+                else:
+                    self.check_log(r,old,quiet)
+
+    def check_order(self,r,old,q):
+        oid=ident(r["id"])
+        if r.get("documentType") in ("CASH_IN","CASH_OUT","EXTERNAL_INVOICE_PAYMENT","INVOICE_FROM_RECEIPTS"):
+            return
+        if canceled(r) and not canceled(old):
+            when=dt(r.get("canceledDate")) or event_time(r) or now()
+            paid=old.get("paid") is True or any(ident(l.get("_orderId"))==oid and l.get("transactionType")=="SALE"
+                     and dt(l.get("created")) and dt(l["created"])<=when for l in self.s.all("money-logs"))
+            items=[i for i in self.s.all("order-items") if ident(i.get("_orderId"))==oid]
+            detail="\n".join("• "+str(i.get("name","?")) for i in items[:12])
+            amount=abs(value(old)) if old else abs(value(r))
+            self.emit("order_cancel",r,"🚨 STORNO OPŁACONEGO RACHUNKU" if paid else "🚨 STORNO RACHUNKU",amount,
+                      f"Wartość znana: {fmt(amount)}\nPłatność: {self.payment_names(oid)}\n{detail}",
+                      when=when,legacy="order_cancel_"+oid,quiet=q)
+        elif value(r)<0 and (not old or value(old)!=value(r)) and not any(ident(l.get("_orderId"))==oid and l.get("transactionType")=="REFUND" for l in self.s.all("money-logs")):
+            self.emit("order_refund",r,"💸 UJEMNY RACHUNEK / KOREKTA",abs(value(r)),f"Wartość: {fmt(value(r))} • metoda niepotwierdzona",legacy="order_refund_"+oid,quiet=q)
+        elif flags(r)&(1<<11) and not flags(old)&(1<<11):
+            self.emit("writeoff",r,"⚠️ ROZCHÓD WEWNĘTRZNY",abs(value(r)),f"Wartość: {fmt(value(r))}",quiet=q)
+
+    def check_item(self,r,old,q):
+        o=self.order(r)
+        oid=ident(r.get("_orderId"))
+        iid=ident(r["id"])
+        qty=num(r,"quantity")
+        was=num(old,"quantity")
+        current=item_value(r)
+        desc=f"Pozycja: {r.get('name','?')} × {qty:g}\nWartość: {fmt(current)}"
+        def emit(kind,title,amount,detail,**kw):
+            self.emit(kind,r,title,amount,detail,order=o or {"id":oid},quiet=q,**kw)
+        if canceled(o) or structural(o):
+            return
+        if r.get("canceledDate") and not old.get("canceledDate"):
+            amount=abs(item_value(old)) if old else None
+            legacy=self.s.get("legacy-quantity",iid)
+            known_qty=was if old else money(legacy.get("q"))
+            when=dt(r["canceledDate"]) or event_time(r) or now()
+            created=dt(r.get("created"))
+            late=created and (when-created)>=timedelta(minutes=self.c.late)
+            emit("item_void","🚨 PÓŹNE STORNO POZYCJI" if late else "⚠️ STORNO POZYCJI",
+                 amount or 0,f"Pozycja: {r.get('name','?')}\nIlość przed: {known_qty or 'nieznana'}\n"
+                 + (f"Wartość przed: {fmt(amount)}" if amount is not None else "Wartość przed: nieznana"),
+                 when=when,legacy="item_void_"+iid)
+            return
+        if r.get("canceledDate"):
+            return
+        if qty<0 and (not old or was!=qty):
+            emit("item_refund","💸 ZWROT POZYCJI",abs(current),desc,legacy="item_void_"+iid)
+            return
+        if qty<=0:
+            return
+        if old and was>qty and not r.get("_relatedOrderItemId"):
+            emit("quantity_down","⚠️ ZMNIEJSZENIE ILOŚCI",max(0,item_value(old)-current),
+                 f"Pozycja: {r.get('name','?')}\nIlość: {was:g} → {qty:g}\n{desc}")
+        rate=num(r,"discountPercent")
+        if rate>self.c.discount and (not old or rate!=num(old,"discountPercent") or qty!=was):
+            emit("discount",f"🏷️ RABAT {rate:g}%",discount(r),desc+f"\nKwota rabatu: {fmt(discount(r))}",
+                 legacy="item_disc_"+iid if not old else None)
+        if current==0 and r.get("totalPriceWithVat") is not None and (not old or item_value(old)!=0):
+            emit("free","🚨 POZYCJA ZA 0 ZŁ",0,desc)
+        p=self.s.get("products",r.get("_productId"))
+        price=num(r,"unitPriceWithVat")
+        prices=[num(p,k) for k in ("priceWithVat","priceWithVatB","priceWithVatC","priceWithVatD","priceWithVatE")
+                if p.get(k) is not None and num(p,k)>0]
+        if prices and not p.get("requiresPriceEntry") and not r.get("onSale") and price<min(prices)-Decimal("0.01") \
+                and (not old or price!=num(old,"unitPriceWithVat")):
+            emit("price","⚠️ CENA PONIŻEJ CENNIKA (do weryfikacji)",(min(prices)-price)*qty,
+                 desc+f"\nCena jednostkowa: {fmt(price)} / najniższa cena katalogowa: {fmt(min(prices))}")
+
+    def check_log(self,r,old,q):
+        typ=r.get("transactionType")
+        amount=num(r,"amount")
+        lid=ident(r["id"])
+        if old:
+            return
+        o=self.order(r) or {"id":ident(r.get("_orderId"))}
+        if typ=="REFUND":
+            self.emit("refund",r,"💸 ZWROT PŁATNOŚCI",abs(amount),
+                      f"Kwota: {fmt(abs(amount))}\nMetoda: {PAYMENTS.get(ident(r.get('paymentTypeId')),'inna/nieznana')}",
+                      order=o,quiet=q)
+        elif typ=="CASH_IN_OUT" and amount<0:
+            if abs(amount)>self.c.payout or not str(r.get("note") or "").strip():
+                self.emit("cash_out",r,"💰 WYPŁATA Z KASY (KW)",abs(amount),
+                          f"Kwota: {fmt(abs(amount))}\nOpis: {r.get('note') or 'BRAK'}",
+                          order=o,legacy="cash_out_"+lid,quiet=q)
+        elif typ=="CASH_IN_OUT" and amount>0:
+            self.emit("cash_in",r,"💵 WPŁATA DO KASY (KP)",amount,f"Kwota: {fmt(amount)}",order=o,quiet=q)
+
+    def sync(self):
+        started=now()
+        last=dt(self.s.meta("checkpoint"))
+        start=(last-self.c.overlap) if last else started-self.c.bootstrap
+        # Read all three entities before advancing the cursor; failure cannot silently drop a page.
+        batches={ep:self.api.changes(ep,start) for ep in ENTITIES}
+        refresh=dt(self.s.meta("catalog_updated"))
+        catalog={}
+        if not refresh or started-refresh>timedelta(minutes=15):
+            for ep in ("employees","products","tables"):
+                try:
+                    catalog[ep]=list(self.api.pages(ep))
+                except urllib.error.HTTPError as e:
+                    if e.code!=403:
+                        raise
+                    LOG.warning("Brak uprawnień do %s",ep)
+        with self.s.db:
+            for ep,rows in catalog.items():
+                for r in rows:
+                    self.s.put(ep,r["id"],r)
+            if catalog:
+                self.s.set("catalog_updated",stamp(started))
+            self.apply(batches,quiet=not last and not self.c.alert_history)
+            self.s.set("checkpoint",stamp(started))
+            self.aggregate(started)
+            if self.s.meta("failed")=="1":
+                self.s.queue("recovered:"+stamp(started),"system",started,0,"","✅ Synchronizacja Dotykačka przywrócona")
+            self.s.set("failed","0")
+
+    def aggregate(self,t):
+        local=t.astimezone(TZ)
+        day=local.date()
+        start=datetime.combine(day,datetime.min.time(),TZ)
+        rows=self.s.events(start,t+timedelta(seconds=1))
+        total=sum((discount(r) for r in self.s.all("order-items") if dt(r.get("created")) and start<=dt(r["created"])<=t and num(r,"quantity")>0 and not r.get("canceledDate") and not canceled(self.order(r)) and not structural(self.order(r))),Decimal(0))
+        if total>self.c.daily_discount:
+            self.s.queue("daily-discount:"+str(day),"aggregate",t,total,"",f"⚠️ Suma zarejestrowanych rabatów przekroczyła {fmt(self.c.daily_discount)}: {fmt(total)}")
+        hour=self.s.events(t-timedelta(hours=1),t+timedelta(seconds=1))
+        counts=Counter(r["employee"] for r in hour if r["kind"] in ("item_void","order_cancel"))
+        for e,n in counts.items():
+            if e and n>=self.c.void_count:
+                self.s.queue(f"void-series:{e}:{local:%Y%m%d%H}","aggregate",t,0,e,
+                             f"⚠️ Seria storn: {n} w ostatniej godzinie\nPracownik: {self.name('employees',e)}")
+        logs=[r for r in self.s.all("money-logs") if r.get("transactionType")=="CASH_IN_OUT"
+              and num(r,"amount")<0 and dt(r.get("created")) and start<=dt(r["created"])<=t]
+        small=[r for r in logs if abs(num(r,"amount"))<=self.c.payout]
+        payout=sum((abs(num(r,"amount")) for r in small),Decimal(0))
+        if len(small)>1 and payout>self.c.payout:
+            self.s.queue("payout-series:"+str(day),"aggregate",t,payout,"",f"⚠️ Seria małych wypłat: {len(small)} operacji, łącznie {fmt(payout)}")
+
+    def report(self,day,section="all"):
+        start=datetime.combine(day,datetime.min.time(),TZ)
+        end=start+timedelta(days=1)
+        def in_day(r,field="created"):
+            d=dt(r.get(field))
+            return bool(d and start<=d<end)
+        logs=[r for r in self.s.all("money-logs") if in_day(r)]
+        orders=[r for r in self.s.all("orders") if in_day(r,"completed") and r.get("paid") is True
+                and not canceled(r) and not structural(r) and r.get("documentType")=="RECEIPT" and value(r)>0]
+        ids={ident(r["id"]) for r in orders}
+        payments=defaultdict(Decimal)
+        for l in logs:
+            if l.get("transactionType") in ("SALE","REFUND"):
+                name=PAYMENTS.get(ident(l.get("paymentTypeId")), "Inna metoda "+ident(l.get("paymentTypeId")))
+                payments[name]+=(-abs(num(l,"amount")) if l.get("transactionType")=="REFUND" else num(l,"amount"))
+        total=sum(payments.values(),Decimal(0))
+        events=self.s.events(start,end)
+        counts=Counter(r["kind"] for r in events)
+        dsc=sum((discount(r) for r in self.s.all("order-items") if ident(r.get("_orderId")) in ids and not r.get("canceledDate")),Decimal(0))
+        products=Counter()
+        for r in self.s.all("order-items"):
+            if ident(r.get("_orderId")) in ids and not r.get("canceledDate") and num(r,"quantity")>0:
+                products[str(r.get("name","?"))]+=num(r,"quantity")
+        kp=sum((num(l,"amount") for l in logs if l.get("transactionType")=="CASH_IN_OUT" and num(l,"amount")>0),Decimal(0))
+        kw=sum((abs(num(l,"amount")) for l in logs if l.get("transactionType")=="CASH_IN_OUT" and num(l,"amount")<0),Decimal(0))
+        title=f"📊 {self.c.name} • {day:%d.%m.%Y}\nStan synchronizacji: {local_time(self.s.meta('checkpoint'))}\n"
+        if section=="storna":
+            return title+"\n".join(r["message"] for r in events if r["kind"] in ("order_cancel","item_void","item_refund")) or title
+        if section=="rabaty":
+            return title+f"Rabaty opłaconych paragonów: {fmt(dsc)}\n"+"\n".join(r["message"] for r in events if r["kind"]=="discount")
+        if section=="kasa":
+            return title+f"KP: {fmt(kp)}\nKW: {fmt(kw)}\n"+"\n".join(f"{local_time(l.get('created'))}: {fmt(l.get('amount'))} • {l.get('note') or 'brak opisu'}" for l in logs if l.get("transactionType")=="CASH_IN_OUT")
+        return title+f"\nPłatności netto wg logów: {fmt(total)}\n"+"\n".join(f"• {k}: {fmt(v)}" for k,v in payments.items())+f"\nOpłacone paragony: {len(orders)}\nŚredni paragon: {fmt(sum((value(r) for r in orders),Decimal(0))/len(orders) if orders else 0)}\nStorna rachunków: {counts['order_cancel']}\nStorna pozycji: {counts['item_void']}\nZwroty płatności: {counts['refund']}\nRabaty opłaconych paragonów: {fmt(dsc)}\nKP: {fmt(kp)} • KW: {fmt(kw)}\n\nNajczęściej sprzedawane:\n"+"\n".join(f"• {n}: {q:g}" for n,q in products.most_common(5))
+
+    def scheduled(self):
+        t=now().astimezone(TZ)
+        with self.s.db:
+            if t.time()>=self.c.report_time:
+                self.s.queue("report:"+str(t.date()),"report",now(),0,"",self.report(t.date()))
+            if self.c.close_time and t.time()>=self.c.close_time:
+                start=datetime.combine(t.date(),datetime.min.time(),TZ)
+                logs=[r for r in self.s.all("money-logs") if dt(r.get("created")) and start<=dt(r["created"])<=t]
+                branches={ident(r.get("_branchId")) for r in logs if r.get("transactionType") in ("SALE","REGISTER_OPEN")}
+                for branch in branches:
+                    ops=[r for r in logs if ident(r.get("_branchId"))==branch and r.get("transactionType") in ("REGISTER_OPEN","REGISTER_CLOSE")]
+                    latest=max(ops,key=lambda r:dt(r["created"]),default={})
+                    if latest.get("transactionType")!="REGISTER_CLOSE":
+                        self.s.queue(f"register-close:{t.date()}:{branch}","register_close",now(),0,"",
+                                     f"⚠️ Brak potwierdzonego zamknięcia kasy • lokalizacja {branch or 'nieznana'}")
+
+    def commands(self):
+        offset=int(self.s.meta("telegram_offset","0"))
+        updates=self.t.call("getUpdates",{"offset":offset,"timeout":0,"allowed_updates":["message"]})
+        for u in updates:
+            m=u.get("message",{})
+            chat=ident(m.get("chat",{}).get("id"))
+            user=ident(m.get("from",{}).get("id"))
+            cmd=str(m.get("text","")).split(" ",1)[0].split("@",1)[0]
+            if chat==self.c.chat and (not self.c.users or user in self.c.users):
+                day=now().astimezone(TZ).date()
+                if cmd in ("/dzisiaj","/wczoraj","/storna","/rabaty","/kasa"):
+                    self.t.send(self.report(day-timedelta(days=1) if cmd=="/wczoraj" else day,
+                                             cmd[1:] if cmd in ("/storna","/rabaty","/kasa") else "all"))
+                elif cmd=="/status":
+                    self.t.send(f"Dotykačka: {'błąd synchronizacji' if self.s.meta('failed')=='1' else 'ostatni odczyt'}\n{local_time(self.s.meta('checkpoint'))}")
+                elif cmd in ("/start","/help"):
+                    self.t.send("/dzisiaj /wczoraj /storna /rabaty /kasa /status")
+            with self.s.db:
+                self.s.set("telegram_offset",u["update_id"]+1)
+
+def main():
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+    c=Config()
+    c.validate()
+    s=Store(c.directory)
+    e=Engine(c,s,Dotypos(c),Telegram(c))
+    while True:
+        try:
+            e.sync()
+            e.scheduled()
+        except Exception as exc:
+            LOG.error("Synchronizacja nieudana: %s",type(exc).__name__)
+            with s.db:
+                if s.meta("failed")!="1":
+                    s.queue("failure:"+stamp(now()),"system",now(),0,"","🚨 Błąd synchronizacji Dotykačka; dane mogą być nieaktualne.")
+                s.set("failed","1")
+        try:
+            s.outbox(e.t)
+            e.commands()
+        except Exception as exc:
+            LOG.error("Telegram niedostępny: %s",type(exc).__name__)
+        # Heartbeat tracks loop health separately from upstream availability.
+        (c.directory/"heartbeat").write_text(stamp(now()),encoding="utf-8")
+        time.sleep(c.interval)
+
+if __name__=="__main__":
+    main()
