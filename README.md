@@ -18,6 +18,7 @@ Ustaw zmienne (bez danych domyślnych):
 - STORNO_PO_MINUTACH=30
 - STORNA_NA_GODZINE=5
 - REPORT_TIME=21:30 (Europe/Warsaw)
+- REGISTER_CLOSE_CHECK_TIME= (opcjonalna kontrola zamknięcia kasy, domyślnie wyłączona; ustaw HH:MM po godzinach działalności)
 - INITIAL_LOOKBACK_HOURS=48
 - ALERT_HISTORY=0 (pierwszy odczyt zapisuje historię bez masowej wysyłki alertów historycznych)
 
