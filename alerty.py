@@ -94,6 +94,8 @@ class Config:
         self.late = int(os.getenv("STORNO_PO_MINUTACH", "30"))
         self.void_count = int(os.getenv("STORNA_NA_GODZINE", "5"))
         self.report_time = datetime.strptime(os.getenv("REPORT_TIME", "21:30"), "%H:%M").time()
+        close = os.getenv("REGISTER_CLOSE_CHECK_TIME", "").strip()
+        self.close_time = datetime.strptime(close, "%H:%M").time() if close else None
         self.directory = Path(os.getenv("DATA_DIR", "/data"))
         self.overlap = timedelta(minutes=10)
         self.bootstrap = timedelta(hours=int(os.getenv("INITIAL_LOOKBACK_HOURS", "48")))
@@ -457,7 +459,7 @@ class Engine:
         for l in logs:
             if l.get("transactionType") in ("SALE","REFUND"):
                 name=PAYMENTS.get(ident(l.get("paymentTypeId")), "Inna metoda "+ident(l.get("paymentTypeId")))
-                payments[name]+=num(l,"amount")
+                payments[name]+=(-abs(num(l,"amount")) if l.get("transactionType")=="REFUND" else num(l,"amount"))
         total=sum(payments.values(),Decimal(0))
         events=self.s.events(start,end)
         counts=Counter(r["kind"] for r in events)
@@ -479,9 +481,19 @@ class Engine:
 
     def scheduled(self):
         t=now().astimezone(TZ)
-        if t.time()>=self.c.report_time:
-            with self.s.db:
+        with self.s.db:
+            if t.time()>=self.c.report_time:
                 self.s.queue("report:"+str(t.date()),"report",now(),0,"",self.report(t.date()))
+            if self.c.close_time and t.time()>=self.c.close_time:
+                start=datetime.combine(t.date(),datetime.min.time(),TZ)
+                logs=[r for r in self.s.all("money-logs") if dt(r.get("created")) and start<=dt(r["created"])<=t]
+                branches={ident(r.get("_branchId")) for r in logs if r.get("transactionType") in ("SALE","REGISTER_OPEN")}
+                for branch in branches:
+                    ops=[r for r in logs if ident(r.get("_branchId"))==branch and r.get("transactionType") in ("REGISTER_OPEN","REGISTER_CLOSE")]
+                    latest=max(ops,key=lambda r:dt(r["created"]),default={})
+                    if latest.get("transactionType")!="REGISTER_CLOSE":
+                        self.s.queue(f"register-close:{t.date()}:{branch}","register_close",now(),0,"",
+                                     f"⚠️ Brak potwierdzonego zamknięcia kasy • lokalizacja {branch or 'nieznana'}")
 
     def commands(self):
         offset=int(self.s.meta("telegram_offset","0"))
