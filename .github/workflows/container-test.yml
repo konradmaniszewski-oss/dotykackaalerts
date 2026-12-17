@@ -1,0 +1,30 @@
+name: Container test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build --pull -t dotykackaalerts:test .
+      - name: Test unprivileged process and fresh volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          volume=$(docker volume create)
+          trap 'docker volume rm "$volume"' EXIT
+          docker run --rm -v "$volume:/data" dotykackaalerts:test python -c 'import os; from pathlib import Path; assert os.geteuid() == 10001; p=Path("/data/heartbeat"); p.write_text("test"); assert p.read_text() == "test"'
+      - name: Scan built image
+        run: |
+          docker save dotykackaalerts:test -o "$RUNNER_TEMP/alerts-image.tar"
+          docker run --rm -v "$RUNNER_TEMP/alerts-image.tar:/image.tar:ro" aquasec/trivy:0.77.0 image --input /image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
