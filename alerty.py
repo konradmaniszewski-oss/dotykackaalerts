@@ -171,6 +171,96 @@ class Dotypos:
     def changes(self, ep, start):
         return list(self.pages(ep, {"filter": "versionDate|gteq|" + stamp(start), "sort": "versionDate"}))
 
+
+# Supplemental catalog sync is isolated from transaction cursors and alerts.
+EXTRA_ENTITIES = ("categories", "product-ingredients", "warehouses", "suppliers",
+                  "discount-groups", "branches", "daily-menus", "attendances")
+EXTRA_FIELDS = {
+    "categories": "id name deleted display vat margin maxDiscount",
+    "product-ingredients": "id _parentProductId _productId deleted quantity unit",
+    "warehouses": "id name deleted enabled",
+    "suppliers": "id name deleted display",
+    "discount-groups": "id name deleted discountPercent display",
+    "branches": "id name deleted display",
+    "daily-menus": "id deleted validFrom validUntil",
+    "attendances": "id _branchId _employeeId created deleted event",
+    "warehouse-products": "id _warehouseId _categoryId _supplierId name deleted display unit unitMeasurement currency vat priceWithoutVat priceWithVat purchasePriceWithoutVat minimumQuantity stockQuantityStatus stockStatusVersionDate stockDeduct stockOverdraft",
+}
+
+class ExtraCatalog:
+    """One additional GET every three minutes; commit only complete datasets."""
+    def __init__(self, store, api):
+        self.s, self.api = store, api
+        self.last = None
+        self.index = 0
+        self.job = None
+
+    def endpoints(self):
+        warehouses = sorted({ident(r.get("id")) for r in self.s.all("warehouses")
+                             if not r.get("deleted") and r.get("enabled") is not False
+                             and ident(r.get("id")).isascii() and ident(r.get("id")).isdigit()})
+        return list(EXTRA_ENTITIES) + [f"warehouses/{i}/products" for i in warehouses]
+
+    def step(self, at=None):
+        at = at or now()
+        if self.last is not None and at-self.last < timedelta(minutes=3):
+            return
+        self.last = at
+        if self.job is None:
+            endpoints = self.endpoints()
+            ep = endpoints[self.index % len(endpoints)]
+            self.index += 1
+            self.job = (ep, 1, {}, at)
+        ep, page, rows, started = self.job
+        kind = ep if ep in EXTRA_FIELDS else "warehouse-products"
+        try:
+            # Reuse the token from the successful main sync; never retry or reauthenticate here.
+            if not self.api.token or time.monotonic() >= self.api.expires:
+                return
+            params = {"limit": 100, "page": page}
+            if ep == "attendances":
+                params["filter"] = "versionDate|gteq|" + stamp(started-timedelta(days=30))
+            url = self.api.base + "clouds/" + self.api.cfg.cloud + "/" + ep
+            url += "?" + urllib.parse.urlencode(params)
+            resp = self.api.http.request(url, headers={"Authorization": "Bearer " + self.api.token},
+                                         retry=False)
+            if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+                raise ValueError("Invalid response")
+            batch = resp["data"]
+            if len(batch) > 100:
+                raise ValueError("Unexpected page size")
+            allowed = EXTRA_FIELDS[kind].split()
+            for row in batch:
+                key = ident(row["id"])
+                if not key or key in rows:
+                    raise ValueError("Duplicate or missing ID")
+                clean = {k: row[k] for k in allowed if k in row}
+                if kind == "warehouse-products":
+                    clean["_warehouseId"] = ep.split("/")[1]
+                rows[key] = clean
+            if len(batch) == 100:
+                if page >= 50:
+                    raise ValueError("Page limit")
+                self.job = (ep, page + 1, rows, started)
+                return
+            # A warehouse is stored in its own endpoint namespace.
+            with self.s.db:
+                self.s.db.execute("DELETE FROM records WHERE ep=?", (ep,))
+                for key, row in rows.items():
+                    self.s.put(ep, key, row)
+                self.s.set("extra_synced:" + ep, stamp(at))
+                self.s.set("extra_status:" + ep, "ok")
+            self.job = None
+            LOG.info("Dodatkowy katalog %s: %s rekordów", ep, len(rows))
+        except Exception as exc:
+            with self.s.db:
+                self.s.set("extra_status:" + ep, "error:" + str(getattr(exc, "code", type(exc).__name__)))
+            self.job = None
+            LOG.warning("Dodatkowy katalog %s: %s", ep, getattr(exc, "code", type(exc).__name__))
+            if getattr(exc, "code", None) == 429:
+                self.last = at + timedelta(minutes=30)
+
+
 class Telegram:
     def __init__(self, cfg, http=None):
         self.cfg, self.http = cfg, http or Http()
@@ -597,11 +687,14 @@ def main():
     c.validate()
     s=Store(c.directory)
     e=Engine(c,s,Dotypos(c),Telegram(c))
+    extra=ExtraCatalog(s,e.api) if os.getenv("EXTRA_CATALOG_SYNC", "0") == "1" else None
     threading.Thread(target=command_worker,args=(c,),daemon=True,name="telegram-commands").start()
     while True:
+        synced=False
         try:
             e.sync()
             e.scheduled()
+            synced=True
         except Exception as exc:
             LOG.error("Synchronizacja nieudana: %s",type(exc).__name__)
             with s.db:
@@ -612,6 +705,11 @@ def main():
             s.outbox(e.t)
         except Exception as exc:
             LOG.error("Telegram niedostępny: %s",type(exc).__name__)
+        if synced and extra is not None:
+            try:
+                extra.step()
+            except Exception as exc:
+                LOG.warning("Dodatkowy katalog: %s", type(exc).__name__)
         # Heartbeat tracks loop health separately from upstream availability.
         (c.directory/"heartbeat").write_text(stamp(now()),encoding="utf-8")
         time.sleep(c.interval)
