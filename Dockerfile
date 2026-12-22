@@ -5,7 +5,7 @@ RUN apk upgrade --no-cache && apk add --no-cache tzdata
 ENV PYTHONUNBUFFERED=1 DATA_DIR=/data INTERWAL_SEKUND=60 TZ=Europe/Warsaw
 
 WORKDIR /app
-COPY alerty.py .
+COPY --chmod=0644 alerty.py .
 
 RUN addgroup -S -g 10001 alerty \
     && adduser -S -D -H -u 10001 -G alerty alerty \
