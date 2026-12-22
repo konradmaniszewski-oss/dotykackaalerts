@@ -41,14 +41,37 @@ jobs:
       - name: Scan dependencies and infrastructure configuration
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" aquasec/trivy:0.77.0 fs --skip-dirs /repo/.git --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 1 /repo
-  base-images:
+    container-image:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ["python:3.12-slim", "python:3.12-slim-bookworm", "python:3.12-alpine"]
     steps:
-      - name: Scan declared container image
-        env:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build container
+        run: docker build --pull -t dotykackaalerts-ci:scan .
+
+      - name: Test container
+        run: |
+          docker run --rm --network none --entrypoint python dotykackaalerts-ci:scan -c '
+          import os, ssl
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          from alerty import Store
+          assert os.getuid() == 10001
+          ZoneInfo("Europe/Warsaw")
+          ssl.create_default_context()
+          s = Store(Path("/data"))
+          assert s.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+          Path("/data/heartbeat").write_text("OK")
+          print("Container smoke test: OK")
+          '
+
+      - name: Scan built container
+        run: |
+          docker save -o "$RUNNER_TEMP/alerty.tar" dotykackaalerts-ci:scan
+          docker run --rm -v "$RUNNER_TEMP/alerty.tar:/image.tar:ro" \
+            aquasec/trivy:0.77.0 image --input /image.tar \
+            --scanners vuln --severity HIGH,CRITICAL --exit-code 1
           IMAGE: ${{ matrix.image }}
         run: docker run --rm aquasec/trivy:0.77.0 image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"
