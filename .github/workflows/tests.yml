@@ -3,6 +3,8 @@ on:
   push:
     branches: [main, alerts-v2]
   pull_request:
+permissions:
+  contents: read
 jobs:
   unit:
     runs-on: ubuntu-latest
