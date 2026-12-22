@@ -135,5 +135,52 @@ class BotTest(unittest.TestCase):
         self.assertFalse(ensure_polling(SimpleNamespace(call=call),False))
         self.assertEqual(calls,["getWebhookInfo"])
 
+
+class ExtraCatalogTest(unittest.TestCase):
+    def setUp(self):
+        from alerty import ExtraCatalog
+        self.tmp = tempfile.TemporaryDirectory()
+        self.s = Store(Path(self.tmp.name))
+        self.responses = []
+        self.calls = []
+        def request(url, **kwargs):
+            self.calls.append((url, kwargs))
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return {"data": response}
+        self.api = SimpleNamespace(token="dummy", expires=float("inf"),
+            base="https://example.invalid/", cfg=SimpleNamespace(cloud="1"),
+            http=SimpleNamespace(request=request))
+        self.extra = ExtraCatalog(self.s, self.api)
+        self.at = now()
+    def tearDown(self):
+        self.s.db.close()
+        self.tmp.cleanup()
+    def test_pagination_atomic_and_no_sensitive_fields(self):
+        self.responses.extend([[{"id":i, "name":"Test", "email":"private"} for i in range(100)],
+                               [{"id":100,"name":"Other"}]])
+        self.extra.step(self.at)
+        self.assertEqual(self.s.all("categories"), [])
+        self.extra.step(self.at+timedelta(minutes=1))
+        self.assertEqual(len(self.calls), 1)
+        self.extra.step(self.at+timedelta(minutes=3))
+        self.assertEqual(len(self.s.all("categories")),101)
+        self.assertNotIn("email", self.s.get("categories","1"))
+        self.assertEqual(self.s.meta("extra_status:categories"),"ok")
+        self.assertFalse(self.calls[0][1]["retry"])
+    def test_failure_retains_snapshot(self):
+        with self.s.db:
+            self.s.put("categories","1",{"id":1,"name":"Old"})
+        self.responses.extend([[{"id":i} for i in range(100)], RuntimeError()])
+        self.extra.step(self.at)
+        self.extra.step(self.at+timedelta(minutes=3))
+        self.assertEqual(self.s.get("categories","1")["name"],"Old")
+        self.assertEqual(self.s.meta("extra_status:categories"),"error:RuntimeError")
+    def test_warehouse_endpoints(self):
+        with self.s.db:
+            self.s.put("warehouses","123",{"id":123,"enabled":True})
+        self.assertIn("warehouses/123/products", self.extra.endpoints())
+
 if __name__=="__main__":
     unittest.main()
