@@ -42,12 +42,59 @@ class BotTest(unittest.TestCase):
     def test_no_description_payout(self):
         self.apply(**{"money-logs":[self.log("CASH_IN_OUT",-5)]})
         self.assertEqual(self.kinds(),["cash_out"])
-    def test_split(self):
-        o=self.order()
-        o["flags"]=1
-        o["canceledDate"]=self.t
-        self.apply(orders=[o],**{"order-items":[self.item(canceledDate=self.t)]})
-        self.assertEqual(self.kinds(),[])
+    def apply_split(self, source_order_id=1, **replacement_fields):
+        source = self.item(_productId=10)
+        self.apply(orders=[self.order()], **{"order-items": [source]})
+        replacement_order = {**self.order(), "id": 3, "_sourceOrderId": source_order_id}
+        replacement = self.item(id=4, _orderId=3, _relatedOrderItemId=2, _productId=10)
+        replacement.update(replacement_fields)
+        removed = self.item(_productId=10, canceledDate=self.t, quantity=0, totalPriceWithVat=0)
+        self.apply(orders=[replacement_order], **{"order-items": [removed, replacement]})
+        return replacement
+
+    def test_split_with_linked_replacement(self):
+        self.apply_split()
+        self.assertEqual(self.kinds(), [])
+
+    def test_unlinked_similar_item_does_not_hide_void(self):
+        self.apply_split(_relatedOrderItemId=None)
+        self.assertEqual(self.kinds(), ["item_void"])
+
+    def test_missing_order_link_does_not_hide_void(self):
+        self.apply_split(source_order_id=None)
+        self.assertEqual(self.kinds(), ["item_void"])
+
+    def test_inactive_replacement_does_not_hide_void(self):
+        self.apply_split(canceledDate=self.t)
+        voids = [row["k"] for row in self.s.db.execute("SELECT k FROM events WHERE kind='item_void'")]
+        self.assertTrue(any(key.startswith("item_void:2:") for key in voids))
+
+    def test_mismatched_quantity_does_not_hide_void(self):
+        self.apply_split(quantity=1)
+        self.assertEqual(self.kinds(), ["item_void"])
+
+    def test_void_after_split_on_destination(self):
+        replacement = self.apply_split()
+        self.apply(**{"order-items": [{**replacement, "canceledDate": self.t,
+                                       "quantity": 0, "totalPriceWithVat": 0}]})
+        self.assertEqual(self.kinds(), ["item_void"])
+
+    def test_structural_source_without_links(self):
+        for bit in (4, 17):  # MERGED and MOVED_FROM
+            with self.subTest(bit=bit):
+                self.apply(orders=[self.order()], **{"order-items": [self.item()]})
+                source = {**self.order(), "flags": 1 << bit, "canceledDate": self.t}
+                self.apply(orders=[source], **{"order-items": [self.item(canceledDate=self.t)]})
+                self.assertEqual(self.kinds(), [])
+
+    def test_partial_cancellation_and_move_destination_can_have_real_void(self):
+        for bit, item_id in ((0, 2), (18, 5)):  # CANCELED_PART and MOVED_TO
+            with self.subTest(bit=bit):
+                self.apply(orders=[{**self.order(), "flags": 1 << bit}],
+                           **{"order-items": [self.item(id=item_id)]})
+                self.apply(**{"order-items": [self.item(id=item_id, canceledDate=self.t)]})
+        self.assertEqual(self.kinds(), ["item_void", "item_void"])
+
     def test_cancel_group(self):
         self.apply(orders=[self.order()],**{"order-items":[self.item()]})
         o=self.order()
@@ -55,6 +102,12 @@ class BotTest(unittest.TestCase):
         o["canceledDate"]=self.t
         self.apply(orders=[o],**{"order-items":[self.item(canceledDate=self.t,quantity=0)]})
         self.assertEqual(self.kinds(),["order_cancel"])
+    def test_explicit_cancellation_with_structural_flags_is_reported(self):
+        self.apply(orders=[self.order()])
+        self.apply(orders=[{**self.order(), "flags": (1 << 1) | (1 << 18),
+                            "canceledDate": self.t}])
+        self.assertEqual(self.kinds(), ["order_cancel"])
+
     def test_quantity(self):
         self.apply(**{"order-items":[self.item()]})
         self.apply(**{"order-items":[self.item(quantity=1,totalPriceWithVat=20)]})
