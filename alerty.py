@@ -18,7 +18,8 @@ LOG = logging.getLogger("alerts")
 UTC = timezone.utc
 TZ = ZoneInfo("Europe/Warsaw")
 CANCEL = (1 << 1) | (1 << 2)
-SPLIT = 1 | (1 << 4) | (1 << 17) | (1 << 18)
+STRUCTURAL_SOURCE = (1 << 4) | (1 << 17)  # MERGED, MOVED_FROM
+ORDER_FALLBACK_EXCLUSIONS = (1 << 0) | STRUCTURAL_SOURCE | (1 << 18)
 PAYMENTS = {"900000001": "Gotówka", "900000002": "Karta",
             "900000009": "Przelew", "900000012": "Rozchód"}
 ENTITIES = ("orders", "order-items", "money-logs")
@@ -57,10 +58,10 @@ def flags(r):
 
 def canceled(r):
     return bool(flags(r) & CANCEL or str(r.get("status", "")).lower() == "canceled"
-                and not flags(r) & SPLIT or r.get("canceledDate") and not flags(r) & SPLIT)
+                and not flags(r) & ORDER_FALLBACK_EXCLUSIONS or r.get("canceledDate") and not flags(r) & ORDER_FALLBACK_EXCLUSIONS)
 
 def structural(r):
-    return bool(flags(r) & SPLIT and not flags(r) & CANCEL)
+    return bool(flags(r) & ORDER_FALLBACK_EXCLUSIONS and not flags(r) & CANCEL)
 
 def num(r, name, fallback=None):
     v = r.get(name)
@@ -391,6 +392,12 @@ class Engine:
                     continue
                 previous[(ep,ident(r["id"]))]=old
                 self.s.put(ep,r["id"],r)
+        replacements = defaultdict(list)
+        for item in batches.get("order-items", ()):
+            key = ("order-items", ident(item.get("id")))
+            related = ident(item.get("_relatedOrderItemId"))
+            if related and previous.get(key) == {} and self.s.get(*key) == item:
+                replacements[related].append(item)
         for ep,records in batches.items():
             for r in records:
                 old=previous.get((ep,ident(r["id"])))
@@ -399,7 +406,7 @@ class Engine:
                 if ep=="orders":
                     self.check_order(r,old,quiet)
                 elif ep=="order-items":
-                    self.check_item(r,old,quiet)
+                    self.check_item(r,old,quiet,replacements.get(ident(r["id"]), ()))
                 else:
                     self.check_log(r,old,quiet)
 
@@ -422,7 +429,25 @@ class Engine:
         elif flags(r)&(1<<11) and not flags(old)&(1<<11):
             self.emit("writeoff",r,"⚠️ ROZCHÓD WEWNĘTRZNY",abs(value(r)),f"Wartość: {fmt(value(r))}",quiet=q)
 
-    def check_item(self,r,old,q):
+    def has_linked_replacement(self, item, old, replacements):
+        # Both links and a complete active replacement are required.
+        if len(replacements) != 1 or num(old, "quantity") <= 0:
+            return False
+        replacement = replacements[0]
+        source_id = ident(item.get("_orderId"))
+        target_id = ident(replacement.get("_orderId"))
+        product_id = ident(old.get("_productId"))
+        target = self.order(replacement)
+        return bool(
+            source_id and target_id and source_id != target_id
+            and ident(target.get("_sourceOrderId")) == source_id
+            and not canceled(target) and not flags(target) & STRUCTURAL_SOURCE
+            and product_id and ident(replacement.get("_productId")) == product_id
+            and num(replacement, "quantity") == num(old, "quantity")
+            and not replacement.get("canceledDate")
+        )
+
+    def check_item(self,r,old,q,replacements=()):
         o=self.order(r)
         oid=ident(r.get("_orderId"))
         iid=ident(r["id"])
@@ -432,9 +457,11 @@ class Engine:
         desc=f"Pozycja: {r.get('name','?')} × {qty:g}\nWartość: {fmt(current)}"
         def emit(kind,title,amount,detail,**kw):
             self.emit(kind,r,title,amount,detail,order=o or {"id":oid},quiet=q,**kw)
-        if canceled(o) or structural(o):
+        if canceled(o) or flags(o) & STRUCTURAL_SOURCE:
             return
         if r.get("canceledDate") and not old.get("canceledDate"):
+            if self.has_linked_replacement(r, old, replacements):
+                return
             amount=abs(item_value(old)) if old else None
             legacy=self.s.get("legacy-quantity",iid)
             known_qty=was if old else money(legacy.get("q"))
@@ -446,7 +473,7 @@ class Engine:
                  + (f"Wartość przed: {fmt(amount)}" if amount is not None else "Wartość przed: nieznana"),
                  when=when,legacy="item_void_"+iid)
             return
-        if r.get("canceledDate"):
+        if r.get("canceledDate") or structural(o):
             return
         if qty<0 and (not old or was!=qty):
             emit("item_refund","💸 ZWROT POZYCJI",abs(current),desc,legacy="item_void_"+iid)
