@@ -43,6 +43,7 @@ class BotTest(unittest.TestCase):
         self.apply(**{"money-logs":[self.log("CASH_IN_OUT",-5)]})
         self.assertEqual(self.kinds(),["cash_out"])
     def apply_split(self, source_order_id=1, **replacement_fields):
+        self.split_at = now()
         source = self.item(_productId=10)
         self.apply(orders=[self.order()], **{"order-items": [source]})
         replacement_order = {**self.order(), "id": 3, "_sourceOrderId": source_order_id}
@@ -54,29 +55,40 @@ class BotTest(unittest.TestCase):
 
     def test_split_with_linked_replacement(self):
         self.apply_split()
+        self.settle_split()
         self.assertEqual(self.kinds(), [])
 
     def test_unlinked_similar_item_does_not_hide_void(self):
         self.apply_split(_relatedOrderItemId=None)
+        self.settle_split()
         self.assertEqual(self.kinds(), ["item_void"])
 
     def test_missing_order_link_does_not_hide_void(self):
         self.apply_split(source_order_id=None)
+        self.settle_split()
         self.assertEqual(self.kinds(), ["item_void"])
 
     def test_inactive_replacement_does_not_hide_void(self):
         self.apply_split(canceledDate=self.t)
+        self.settle_split()
         voids = [row["k"] for row in self.s.db.execute("SELECT k FROM events WHERE kind='item_void'")]
         self.assertTrue(any(key.startswith("item_void:2:") for key in voids))
 
     def test_mismatched_quantity_does_not_hide_void(self):
         self.apply_split(quantity=1)
+        self.settle_split()
         self.assertEqual(self.kinds(), ["item_void"])
 
     def test_void_after_split_on_destination(self):
+        from unittest.mock import patch
         replacement = self.apply_split()
-        self.apply(**{"order-items": [{**replacement, "canceledDate": self.t,
-                                       "quantity": 0, "totalPriceWithVat": 0}]})
+        self.settle_split()
+        self.split_at += self.c.overlap + timedelta(seconds=2)
+        with patch("alerty.now", return_value=self.split_at):
+            self.apply(**{"order-items": [{**replacement, "canceledDate": stamp(self.split_at),
+                                           "versionDate": stamp(self.split_at),
+                                           "quantity": 0, "totalPriceWithVat": 0}]})
+        self.settle_split()
         self.assertEqual(self.kinds(), ["item_void"])
 
     def test_structural_source_without_links(self):
@@ -117,6 +129,147 @@ class BotTest(unittest.TestCase):
         self.apply(**{"money-logs":[r]})
         self.apply(**{"money-logs":[r]})
         self.assertEqual(self.kinds(),["refund"])
+    def split_fixture(self, products=(10,), quantity=2):
+        self.split_at = now()
+        self.split_time = stamp(self.split_at)
+        self.created = stamp(self.split_at - timedelta(hours=1))
+        self.source_order = {**self.order(), "created": self.created,
+                             "documentNumber": "0", "_tableId": 20, "_branchId": 1}
+        self.target_order = {**self.source_order, "id": 3, "paid": True}
+        self.source_items = [
+            self.item(id=100 + i, _productId=product, _employeeId=9, created=self.created,
+                      quantity=quantity, totalPriceWithVat=20 * quantity,
+                      versionDate=self.created)
+            for i, product in enumerate(products)
+        ]
+        self.apply(orders=[self.source_order], **{"order-items": self.source_items})
+
+    def split_changes(self, remaining=0, moved=2, **target_fields):
+        source = [{**item, "versionDate": self.split_time,
+                   "quantity": remaining, "totalPriceWithVat": remaining * 20,
+                   **({"canceledDate": self.split_time} if not remaining else {})}
+                  for item in self.source_items]
+        targets = [{**item, "id": item["id"] + 100, "_orderId": 3,
+                    "versionDate": self.split_time, "quantity": moved,
+                    "totalPriceWithVat": moved * 20, **target_fields}
+                   for item in self.source_items]
+        return source, targets
+
+    def settle_split(self):
+        from unittest.mock import patch
+        at = self.split_at + self.c.overlap + timedelta(seconds=1)
+        with patch("alerty.now", return_value=at), self.s.db:
+            self.e.apply({})
+            self.e.aggregate(at)
+
+    def test_unlinked_paid_split_is_not_late_void_or_series(self):
+        self.split_fixture(products=range(10, 16))
+        removed, targets = self.split_changes()
+        self.apply(orders=[self.target_order], **{"order-items": targets + removed})
+        self.settle_split()
+        self.assertEqual(self.kinds(), [])
+
+    def test_split_partial_quantity_across_cycles_and_restart(self):
+        self.split_fixture()
+        reduced, targets = self.split_changes(remaining=1, moved=1)
+        self.apply(**{"order-items": reduced})
+        self.assertEqual(self.kinds(), [])
+        self.s.db.close()
+        self.s = Store(Path(self.tmp.name))
+        self.e = Engine(self.c, self.s, None, None)
+        self.apply(**{"order-items": targets})
+        self.apply(orders=[self.target_order])
+        self.settle_split()
+        self.assertEqual(self.kinds(), [])
+
+    def test_split_target_seen_first_and_multiple_receipts(self):
+        self.split_fixture(quantity=3)
+        removed, targets = self.split_changes(moved=1)
+        second_order = {**self.target_order, "id": 4}
+        second_item = {**targets[0], "id": 300, "_orderId": 4, "quantity": 2,
+                       "totalPriceWithVat": 40}
+        self.apply(orders=[self.target_order, second_order],
+                   **{"order-items": [*targets, second_item]})
+        self.apply(**{"order-items": removed})
+        self.settle_split()
+        self.assertEqual(self.kinds(), [])
+
+    def test_ambiguous_replacement_keeps_void_and_real_order_number(self):
+        self.split_fixture()
+        removed, targets = self.split_changes()
+        second_order = {**self.target_order, "id": 4}
+        self.apply(orders=[self.target_order, second_order], **{
+            "order-items": [*removed, *targets, {**targets[0], "id": 300, "_orderId": 4}]})
+        self.settle_split()
+        self.assertEqual(self.kinds(), ["item_void"])
+        message = self.s.db.execute("SELECT message FROM events").fetchone()[0]
+        self.assertIn("PÓŹNE STORNO", message)
+        self.assertIn("Rachunek: 1", message)
+
+    def test_unmatched_reduction_with_related_id_still_alerts(self):
+        self.split_fixture()
+        reduced, _ = self.split_changes(remaining=1)
+        reduced[0]["_relatedOrderItemId"] = 99
+        self.apply(**{"order-items": reduced})
+        self.settle_split()
+        self.assertEqual(self.kinds(), ["quantity_down"])
+
+    def test_candidate_cannot_cover_two_source_items(self):
+        self.split_fixture(products=(10, 10))
+        removed, targets = self.split_changes()
+        self.apply(orders=[self.target_order], **{"order-items": [*removed, targets[0]]})
+        self.settle_split()
+        self.assertEqual(self.kinds(), ["item_void", "item_void"])
+
+    def test_other_table_does_not_hide_void(self):
+        self.split_fixture()
+        removed, targets = self.split_changes()
+        self.apply(orders=[{**self.target_order, "_tableId": 21}],
+                   **{"order-items": [*removed, *targets]})
+        self.settle_split()
+        self.assertEqual(self.kinds(), ["item_void"])
+
+    def test_conflicting_explicit_link_does_not_hide_void(self):
+        self.split_fixture()
+        removed, targets = self.split_changes(_relatedOrderItemId=999)
+        self.apply(orders=[self.target_order], **{"order-items": [*removed, *targets]})
+        self.settle_split()
+        self.assertEqual(self.kinds(), ["item_void"])
+
+    def test_reduction_without_full_quantity_balance_still_alerts(self):
+        self.split_fixture(quantity=3)
+        reduced, targets = self.split_changes(remaining=1, moved=1)
+        self.apply(orders=[self.target_order], **{"order-items": [*reduced, *targets]})
+        self.settle_split()
+        self.assertEqual(self.kinds(), ["quantity_down"])
+
+    def test_unmatched_voids_still_count_once_toward_series(self):
+        self.split_fixture(products=range(10, 16))
+        removed, _ = self.split_changes()
+        self.apply(**{"order-items": removed})
+        self.apply(**{"order-items": removed})
+        self.settle_split()
+        self.settle_split()
+        self.assertEqual(self.kinds().count("item_void"), 6)
+        self.assertEqual(self.kinds().count("aggregate"), 1)
+
+    def test_source_order_id_can_be_recovered_from_previous_item(self):
+        self.split_fixture()
+        removed, targets = self.split_changes()
+        removed[0]["_orderId"] = 0
+        self.apply(orders=[self.target_order], **{"order-items": [*removed, *targets]})
+        self.settle_split()
+        self.assertEqual(self.kinds(), [])
+
+    def test_replacement_after_deadline_does_not_silence_void(self):
+        from unittest.mock import patch
+        self.split_fixture()
+        removed, targets = self.split_changes()
+        self.apply(**{"order-items": removed})
+        with patch("alerty.now", return_value=self.split_at + self.c.overlap + timedelta(seconds=1)):
+            self.apply(orders=[self.target_order], **{"order-items": targets})
+        self.assertEqual(self.kinds(), ["item_void"])
+
     def test_outbox_retry(self):
         self.apply(**{"money-logs":[self.log("REFUND",-20)]})
         def no(s): raise RuntimeError()
