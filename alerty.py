@@ -40,12 +40,12 @@ def dt(v):
 def event_time(r):
     return dt(r.get("versionDate") or r.get("created"))
 
-def money(v):
+def money(v, fallback=Decimal(0)):
     try:
         d = Decimal(str(v))
-        return d if d.is_finite() else Decimal(0)
+        return d if d.is_finite() else fallback
     except (InvalidOperation, TypeError, ValueError):
-        return Decimal(0)
+        return fallback
 
 def fmt(v):
     return f"{money(v):.2f} zł"
@@ -331,6 +331,9 @@ class Store:
     def all(self,ep):
         return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM records WHERE ep=?", (ep,))]
 
+    def forget(self, ep, key):
+        self.db.execute("DELETE FROM records WHERE ep=? AND id=?", (ep, str(key)))
+
     def queue(self,key,kind,when,amount,employee,message,sent=0):
         self.db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?,?)",
                         (key,kind,stamp(when),str(amount),employee,message,sent))
@@ -369,7 +372,8 @@ class Engine:
         msg=(f"{title}\n📍 {self.c.name}\n🕒 {local_time(stamp(when))}\n"
              f"👤 Pracownik przypisany: {self.name('employees',eid)}\n")
         if oid:
-            msg+=f"🧾 Rachunek: {o.get('documentNumber') or oid}\n"
+            number = o.get("documentNumber")
+            msg+=f"🧾 Rachunek: {number if number and ident(number) != '0' else oid}\n"
         if o.get("_tableId"):
             msg+=f"🪑 Stolik: {self.name('tables',o['_tableId'])}\n"
         if extra:
@@ -380,35 +384,33 @@ class Engine:
             quiet=True
         self.s.queue(key or f"{kind}:{r['id']}:{stamp(when)}",kind,when,amount,eid,msg,sent=int(quiet))
 
-    def apply(self,batches,quiet=False):
-        previous={}
-        for ep,records in batches.items():
-            for r in records:
-                if not ident(r.get("id")):
+    def apply(self, batches, quiet=False):
+        observed = now()
+        changes = {}
+        for ep, records in batches.items():
+            for record in records:
+                key = (ep, ident(record.get("id")))
+                if not key[1]:
                     raise ValueError("Brak ID rekordu")
-                old=self.s.get(ep,r["id"])
-                a,b=event_time(old),event_time(r)
-                if a and b and b<a:
+                previous = self.s.get(*key)
+                before, after = event_time(previous), event_time(record)
+                if previous == record or (before and after and after < before):
                     continue
-                previous[(ep,ident(r["id"]))]=old
-                self.s.put(ep,r["id"],r)
-        replacements = defaultdict(list)
-        for item in batches.get("order-items", ()):
-            key = ("order-items", ident(item.get("id")))
-            related = ident(item.get("_relatedOrderItemId"))
-            if related and previous.get(key) == {} and self.s.get(*key) == item:
-                replacements[related].append(item)
-        for ep,records in batches.items():
-            for r in records:
-                old=previous.get((ep,ident(r["id"])))
-                if old is None or old==r:
-                    continue
-                if ep=="orders":
-                    self.check_order(r,old,quiet)
-                elif ep=="order-items":
-                    self.check_item(r,old,quiet,replacements.get(ident(r["id"]), ()))
-                else:
-                    self.check_log(r,old,quiet)
+                changes[key] = (changes.get(key, (previous, None))[0], record)
+                self.s.put(*key, record)
+
+        for (ep, iid), (old, record) in changes.items():
+            if ep == "orders":
+                self.check_order(record, old, quiet)
+            elif ep == "order-items":
+                if not old and not record.get("canceledDate") and num(record, "quantity") > 0:
+                    self.s.put("split-candidate", iid, {
+                        "id": iid, "observed": stamp(observed), "item": record,
+                    })
+                self.check_item(record, old, quiet, observed)
+            else:
+                self.check_log(record, old, quiet)
+        self.resolve_item_losses(observed)
 
     def check_order(self,r,old,q):
         oid=ident(r["id"])
@@ -429,60 +431,146 @@ class Engine:
         elif flags(r)&(1<<11) and not flags(old)&(1<<11):
             self.emit("writeoff",r,"⚠️ ROZCHÓD WEWNĘTRZNY",abs(value(r)),f"Wartość: {fmt(value(r))}",quiet=q)
 
-    def has_linked_replacement(self, item, old, replacements):
-        # Both links and a complete active replacement are required.
-        if len(replacements) != 1 or num(old, "quantity") <= 0:
-            return False
-        replacement = replacements[0]
+    def item_loss_order(self, item, old):
         source_id = ident(item.get("_orderId"))
-        target_id = ident(replacement.get("_orderId"))
-        product_id = ident(old.get("_productId"))
-        target = self.order(replacement)
+        if source_id in ("", "0"):
+            source_id = ident(old.get("_orderId"))
+        return self.s.get("orders", source_id) or {"id": source_id}
+
+    def split_candidate_matches(self, loss, candidate):
+        item, old = loss["item"], loss["old"]
+        original = candidate["item"]
+        current = self.s.get("order-items", candidate["id"])
+        source, target = self.item_loss_order(item, old), self.order(current)
+        source_id, target_id = ident(source.get("id")), ident(target.get("id"))
+        product = ident(old.get("_productId"))
+        if (not source_id or not target_id or source_id == target_id or
+                current.get("canceledDate") or canceled(target) or flags(target) & STRUCTURAL_SOURCE or
+                ident(current.get("_orderId")) != ident(original.get("_orderId")) or
+                not product or ident(current.get("_productId")) != product or
+                ident(original.get("_productId")) != product or
+                num(current, "quantity") != num(original, "quantity")):
+            return False
+        observed_gap = abs(dt(candidate["observed"]) - dt(loss["observed"]))
+        when = dt(item.get("canceledDate")) or event_time(item)
+        target_when = event_time(original)
+        if observed_gap > self.c.overlap or not target_when or not when or abs(target_when - when) > self.c.overlap:
+            return False
+        order_link, item_link = ident(target.get("_sourceOrderId")), ident(current.get("_relatedOrderItemId"))
+        if order_link == "0":
+            order_link = ""
+        if item_link == "0":
+            item_link = ""
+        if (order_link and order_link != source_id) or (item_link and item_link != ident(item["id"])):
+            return False
+        if order_link and item_link:
+            return True
+
+        # A paid sibling must preserve both creation times, table, location and unit price.
+        created_order, created_item = dt(source.get("created")), dt(old.get("created"))
+        table, branch = ident(source.get("_tableId")), ident(source.get("_branchId"))
+        price = old.get("billedUnitPriceWithVat", old.get("unitPriceWithVat"))
+        target_price = original.get("billedUnitPriceWithVat", original.get("unitPriceWithVat"))
         return bool(
-            source_id and target_id and source_id != target_id
-            and ident(target.get("_sourceOrderId")) == source_id
-            and not canceled(target) and not flags(target) & STRUCTURAL_SOURCE
-            and product_id and ident(replacement.get("_productId")) == product_id
-            and num(replacement, "quantity") == num(old, "quantity")
-            and not replacement.get("canceledDate")
+            target.get("paid") is True
+            and source.get("documentType") == target.get("documentType") == "RECEIPT"
+            and created_order and created_order == dt(target.get("created"))
+            and created_item and created_item == dt(original.get("created")) == dt(current.get("created"))
+            and table not in ("", "0") and table == ident(target.get("_tableId"))
+            and branch == ident(target.get("_branchId"))
+            and price is not None and target_price is not None and money(price) > 0
+            and money(price) == money(target_price) == num(current, "billedUnitPriceWithVat",
+                                                           current.get("unitPriceWithVat"))
         )
 
-    def check_item(self,r,old,q,replacements=()):
-        o=self.order(r)
-        oid=ident(r.get("_orderId"))
-        iid=ident(r["id"])
-        qty=num(r,"quantity")
-        was=num(old,"quantity")
-        current=item_value(r)
-        desc=f"Pozycja: {r.get('name','?')} × {qty:g}\nWartość: {fmt(current)}"
+    def resolve_item_losses(self, observed):
+        losses = self.s.all("item-loss")
+        candidates = self.s.all("split-candidate")
+        due = [loss for loss in losses if observed - dt(loss["observed"]) >= self.c.overlap]
+        matches = {}
+        claims = Counter()
+        if due:
+            by_product = defaultdict(list)
+            for candidate in candidates:
+                by_product[ident(candidate["item"].get("_productId"))].append(candidate)
+            for loss in losses:
+                product = ident(loss["old"].get("_productId"))
+                matches[loss["id"]] = [candidate for candidate in by_product[product]
+                                        if self.split_candidate_matches(loss, candidate)]
+                claims.update(candidate["id"] for candidate in matches[loss["id"]])
+
+        for loss in due:
+            replacements = matches[loss["id"]]
+            item, old = loss["item"], loss["old"]
+            retained = Decimal(0) if item.get("canceledDate") else num(item, "quantity")
+            moved = sum((num(candidate["item"], "quantity") for candidate in replacements), Decimal(0))
+            if replacements and moved == num(old, "quantity") - retained and all(
+                    claims[candidate["id"]] == 1 for candidate in replacements):
+                for candidate in replacements:
+                    self.s.forget("split-candidate", candidate["id"])
+            else:
+                self.emit_item_loss(item, old, loss["quiet"])
+            self.s.forget("item-loss", loss["id"])
+
+        # Keep a destination available for a source observed one overlap later, plus its wait.
+        for candidate in candidates:
+            if observed - dt(candidate["observed"]) > 2 * self.c.overlap:
+                self.s.forget("split-candidate", candidate["id"])
+
+    def emit_item_loss(self, r, old, quiet):
+        order = self.item_loss_order(r, old)
+        if canceled(order) or flags(order) & STRUCTURAL_SOURCE:
+            return
+        iid = ident(r["id"])
+        if r.get("canceledDate"):
+            amount = abs(item_value(old)) if old else None
+            known_qty = num(old, "quantity") if old else money(self.s.get("legacy-quantity", iid).get("q"))
+            when = dt(r["canceledDate"]) or event_time(r) or now()
+            created = dt(r.get("created"))
+            late = created and (when - created) >= timedelta(minutes=self.c.late)
+            self.emit("item_void", r, "🚨 PÓŹNE STORNO POZYCJI" if late else "⚠️ STORNO POZYCJI",
+                      amount or 0, f"Pozycja: {r.get('name','?')}\nIlość przed: {known_qty or 'nieznana'}\n"
+                      + (f"Wartość przed: {fmt(amount)}" if amount is not None else "Wartość przed: nieznana"),
+                      order=order, when=when, legacy="item_void_"+iid, quiet=quiet)
+        else:
+            qty, was = num(r, "quantity"), num(old, "quantity")
+            self.emit("quantity_down", r, "⚠️ ZMNIEJSZENIE ILOŚCI", max(0, item_value(old) - item_value(r)),
+                      f"Pozycja: {r.get('name','?')} × {qty:g}\nIlość: {was:g} → {qty:g}\n"
+                      f"Wartość: {fmt(item_value(r))}", order=order, quiet=quiet)
+
+    def check_item(self, r, old, q, observed):
+        o = self.item_loss_order(r, old)
+        oid = ident(o.get("id"))
+        qty = num(r, "quantity")
+        was = num(old, "quantity")
+        current = item_value(r)
+        desc = f"Pozycja: {r.get('name','?')} × {qty:g}\nWartość: {fmt(current)}"
         def emit(kind,title,amount,detail,**kw):
-            self.emit(kind,r,title,amount,detail,order=o or {"id":oid},quiet=q,**kw)
+            self.emit(kind,r,title,amount,detail,order=o,quiet=q,**kw)
         if canceled(o) or flags(o) & STRUCTURAL_SOURCE:
             return
-        if r.get("canceledDate") and not old.get("canceledDate"):
-            if self.has_linked_replacement(r, old, replacements):
-                return
-            amount=abs(item_value(old)) if old else None
-            legacy=self.s.get("legacy-quantity",iid)
-            known_qty=was if old else money(legacy.get("q"))
-            when=dt(r["canceledDate"]) or event_time(r) or now()
-            created=dt(r.get("created"))
-            late=created and (when-created)>=timedelta(minutes=self.c.late)
-            emit("item_void","🚨 PÓŹNE STORNO POZYCJI" if late else "⚠️ STORNO POZYCJI",
-                 amount or 0,f"Pozycja: {r.get('name','?')}\nIlość przed: {known_qty or 'nieznana'}\n"
-                 + (f"Wartość przed: {fmt(amount)}" if amount is not None else "Wartość przed: nieznana"),
-                 when=when,legacy="item_void_"+iid)
-            return
+        voided = r.get("canceledDate") and not old.get("canceledDate")
+        known_qty = money(r.get("quantity"), fallback=None)
+        reduced = (not r.get("canceledDate") and not old.get("canceledDate")
+                   and known_qty is not None and 0 <= known_qty < was)
+        if voided or reduced:
+            product = ident(old.get("_productId"))
+            if oid not in ("", "0") and was > 0 and product not in ("", "0") and event_time(r):
+                kind = "void" if voided else "quantity"
+                when = (dt(r.get("canceledDate")) if voided else None) or event_time(r)
+                key = f"{kind}:{r['id']}:{stamp(when)}"
+                if not self.s.get("item-loss", key):
+                    self.s.put("item-loss", key, {"id": key, "item": r, "old": old,
+                                                  "quiet": q, "observed": stamp(observed)})
+            else:
+                self.emit_item_loss(r, old, q)
         if r.get("canceledDate") or structural(o):
             return
-        if qty<0 and (not old or was!=qty):
-            emit("item_refund","💸 ZWROT POZYCJI",abs(current),desc,legacy="item_void_"+iid)
+        if qty < 0 and (not old or was != qty):
+            emit("item_refund", "💸 ZWROT POZYCJI", abs(current), desc, legacy="item_void_" + ident(r["id"]))
             return
-        if qty<=0:
+        if qty <= 0:
             return
-        if old and was>qty and not r.get("_relatedOrderItemId"):
-            emit("quantity_down","⚠️ ZMNIEJSZENIE ILOŚCI",max(0,item_value(old)-current),
-                 f"Pozycja: {r.get('name','?')}\nIlość: {was:g} → {qty:g}\n{desc}")
         rate=num(r,"discountPercent")
         if rate>self.c.discount and (not old or rate!=num(old,"discountPercent") or qty!=was):
             emit("discount",f"🏷️ RABAT {rate:g}%",discount(r),desc+f"\nKwota rabatu: {fmt(discount(r))}",
