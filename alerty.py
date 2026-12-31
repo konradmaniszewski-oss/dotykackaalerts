@@ -18,6 +18,7 @@ LOG = logging.getLogger("alerts")
 UTC = timezone.utc
 TZ = ZoneInfo("Europe/Warsaw")
 CANCEL = (1 << 1) | (1 << 2)
+PAID_PART = 1 << 6
 STRUCTURAL_SOURCE = (1 << 4) | (1 << 17)  # MERGED, MOVED_FROM
 ORDER_FALLBACK_EXCLUSIONS = (1 << 0) | STRUCTURAL_SOURCE | (1 << 18)
 PAYMENTS = {"900000001": "Gotówka", "900000002": "Karta",
@@ -155,11 +156,11 @@ class Dotypos:
                     raise
                 self.token = ""
 
-    def pages(self, endpoint, params=None):
+    def pages(self, endpoint, params=None, *, missing=True):
         page = 1
         while True:
-            resp = self.get(endpoint, {**(params or {}), "limit": 100, "page": page}, missing=True)
-            if resp is None:
+            resp = self.get(endpoint, {**(params or {}), "limit": 100, "page": page}, missing=missing)
+            if resp is None and missing:
                 break
             if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
                 raise ValueError("Nieprawidłowy format strony: " + endpoint)
@@ -170,7 +171,11 @@ class Dotypos:
             page += 1
 
     def changes(self, ep, start):
-        return list(self.pages(ep, {"filter": "versionDate|gteq|" + stamp(start), "sort": "versionDate"}))
+        return list(self.pages(ep, {"filter": "versionDate|gteq|" + stamp(start),
+                                    "sort": "versionDate"}, missing=False))
+
+    def open_orders(self):
+        return list(self.pages("orders", {"namedFilter": "openOrders"}, missing=False))
 
 
 # Supplemental catalog sync is isolated from transaction cursors and alerts.
@@ -605,12 +610,74 @@ class Engine:
         elif typ=="CASH_IN_OUT" and amount>0:
             self.emit("cash_in",r,"💵 WPŁATA DO KASY (KP)",amount,f"Kwota: {fmt(amount)}",order=o,quiet=q)
 
+    def open_balance(self, orders, logs, day, coverage_start):
+        active = {}
+        seen = set()
+        for order in orders:
+            key = ident(order.get("id")) if isinstance(order, dict) else ""
+            if not key or key in seen:
+                return None
+            seen.add(key)
+            cached = self.s.get("orders", key)
+            cached_at, snapshot_at = event_time(cached), event_time(order)
+            if cached_at and snapshot_at and cached_at > snapshot_at:
+                order = cached
+            if (order.get("paid") is True or order.get("completed")
+                    or str(order.get("status", "")).lower() in ("closed", "canceled")
+                    or canceled(order) or flags(order) & STRUCTURAL_SOURCE
+                    or order.get("documentType") in ("CASH_IN", "CASH_OUT", "EXTERNAL_INVOICE_PAYMENT",
+                                                     "INVOICE_FROM_RECEIPTS", "CORRECTIVE_INVOICE")):
+                continue
+            active[key] = order
+
+        paid = defaultdict(Decimal)
+        sales = set()
+        compatible_total = True
+        for log in logs:
+            kind = log.get("transactionType")
+            if kind not in ("SALE", "REFUND"):
+                continue
+            key = ident(log.get("_orderId"))
+            created = dt(log.get("created"))
+            today = bool(created and created.astimezone(TZ).date() == day)
+            amount = money(log.get("amount"), None)
+            pln = log.get("currency") in (None, "", "PLN")
+            if today and (not pln or amount is None):
+                compatible_total = False
+            if (not key or key == "0") and active and (not created or today):
+                return None
+            if key not in active:
+                continue
+            if (amount is None or not pln
+                    or ident(log.get("_branchId")) != ident(active[key].get("_branchId"))):
+                return None
+            paid[key] += -abs(amount) if kind == "REFUND" else amount
+            if kind == "SALE" and amount > 0:
+                sales.add(key)
+
+        balance = Decimal(0)
+        for key, order in active.items():
+            gross = money(order.get("totalValueRounded"), None)
+            if gross is None or gross < 0 or order.get("currency") not in (None, "", "PLN"):
+                return None
+            if flags(order) & PAID_PART or key in paid:
+                created = dt(order.get("created"))
+                if not created or created < coverage_start or key not in sales or paid[key] < 0:
+                    return None
+            balance += max(Decimal(0), gross - paid[key])
+        return balance, compatible_total
+
     def sync(self):
         started=now()
         last=dt(self.s.meta("checkpoint"))
         start=(last-self.c.overlap) if last else started-self.c.bootstrap
         # Read all three entities before advancing the cursor; failure cannot silently drop a page.
         batches={ep:self.api.changes(ep,start) for ep in ENTITIES}
+        try:
+            open_orders = self.api.open_orders()
+        except (OSError, ValueError):
+            LOG.warning("Nie udało się odczytać otwartych rachunków")
+            open_orders = None
         refresh=dt(self.s.meta("catalog_updated"))
         catalog={}
         if not refresh or started-refresh>timedelta(minutes=15):
@@ -628,6 +695,13 @@ class Engine:
             if catalog:
                 self.s.set("catalog_updated",stamp(started))
             self.apply(batches,quiet=not last and not self.c.alert_history)
+            coverage_start = dt(self.s.meta("payments_coverage_start")) or start
+            self.s.set("payments_coverage_start", stamp(coverage_start))
+            day = started.astimezone(TZ).date()
+            balance = (self.open_balance(open_orders, self.s.all("money-logs"), day, coverage_start)
+                       if open_orders is not None else None)
+            self.s.set("open_balance", "" if balance is None else balance[0])
+            self.s.set("open_balance_can_combine", int(balance is not None and balance[1]))
             self.s.set("checkpoint",stamp(started))
             self.aggregate(started)
             if self.s.meta("failed")=="1":
@@ -656,6 +730,15 @@ class Engine:
             self.s.queue("payout-series:"+str(day),"aggregate",t,payout,"",f"⚠️ Seria małych wypłat: {len(small)} operacji, łącznie {fmt(payout)}")
 
     def report(self,day,section="all"):
+        # The command worker has a separate connection. Read logs and open
+        # balance from the same commit, even if a sync completes mid-report.
+        self.s.db.execute("SAVEPOINT report_snapshot")
+        try:
+            return self._report(day, section)
+        finally:
+            self.s.db.execute("RELEASE report_snapshot")
+
+    def _report(self, day, section):
         start=datetime.combine(day,datetime.min.time(),TZ)
         end=start+timedelta(days=1)
         def in_day(r,field="created"):
@@ -687,7 +770,20 @@ class Engine:
             return title+f"Rabaty opłaconych paragonów: {fmt(dsc)}\n"+"\n".join(r["message"] for r in events if r["kind"]=="discount")
         if section=="kasa":
             return title+f"KP: {fmt(kp)}\nKW: {fmt(kw)}\n"+"\n".join(f"{local_time(l.get('created'))}: {fmt(l.get('amount'))} • {l.get('note') or 'brak opisu'}" for l in logs if l.get("transactionType")=="CASH_IN_OUT")
-        return title+f"\nPłatności netto wg logów: {fmt(total)}\n"+"\n".join(f"• {k}: {fmt(v)}" for k,v in payments.items())+f"\nOpłacone paragony: {len(orders)}\nŚredni paragon: {fmt(sum((value(r) for r in orders),Decimal(0))/len(orders) if orders else 0)}\nStorna rachunków: {counts['order_cancel']}\nStorna pozycji: {counts['item_void']}\nZwroty płatności: {counts['refund']}\nRabaty opłaconych paragonów: {fmt(dsc)}\nKP: {fmt(kp)} • KW: {fmt(kw)}\n\nNajczęściej sprzedawane:\n"+"\n".join(f"• {n}: {q:g}" for n,q in products.most_common(5))
+        open_lines = ""
+        at = now()
+        if day == at.astimezone(TZ).date():
+            synced = dt(self.s.meta("checkpoint"))
+            balance = money(self.s.meta("open_balance"), None)
+            max_age = max(self.c.overlap, timedelta(seconds=2 * self.c.interval))
+            if (self.s.meta("failed") == "1" or not synced
+                    or synced.astimezone(TZ).date() != day or not timedelta(0) <= at - synced <= max_age):
+                balance = None
+            open_text = fmt(balance) if balance is not None else "dane niedostępne"
+            can_combine = balance is not None and self.s.meta("open_balance_can_combine") == "1"
+            combined = fmt(total + balance) if can_combine else "dane niedostępne"
+            open_lines = f"Otwarte rachunki: {open_text}\nRazem z otwartymi: {combined}\n"
+        return title+f"\nPłatności netto wg logów: {fmt(total)}\n"+open_lines+"\n".join(f"• {k}: {fmt(v)}" for k,v in payments.items())+f"\nOpłacone paragony: {len(orders)}\nŚredni paragon: {fmt(sum((value(r) for r in orders),Decimal(0))/len(orders) if orders else 0)}\nStorna rachunków: {counts['order_cancel']}\nStorna pozycji: {counts['item_void']}\nZwroty płatności: {counts['refund']}\nRabaty opłaconych paragonów: {fmt(dsc)}\nKP: {fmt(kp)} • KW: {fmt(kw)}\n\nNajczęściej sprzedawane:\n"+"\n".join(f"• {n}: {q:g}" for n,q in products.most_common(5))
 
     def scheduled(self):
         t=now().astimezone(TZ)

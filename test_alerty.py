@@ -1,9 +1,11 @@
 import tempfile
 import unittest
+import urllib.error
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
-from datetime import timedelta
-from alerty import Store, Engine, Config, now, stamp, Dotypos, canceled, structural
+from datetime import datetime, timedelta, timezone
+from alerty import Store, Engine, Config, now, stamp, Dotypos, TZ, canceled, structural
 
 class BotTest(unittest.TestCase):
     def setUp(self):
@@ -294,9 +296,131 @@ class BotTest(unittest.TestCase):
         self.assertIsNone(self.s.meta("checkpoint"))
     def test_report(self):
         self.apply(**{"money-logs":[self.log("SALE",100,paymentTypeId=900000001)]})
-        from alerty import TZ
         report=self.e.report(now().astimezone(TZ).date())
         self.assertIn("Gotówka: 100.00",report)
+    def sync_report(self, open_orders, **changes):
+        def read_open():
+            if isinstance(open_orders, Exception):
+                raise open_orders
+            return open_orders
+
+        self.e.api = SimpleNamespace(
+            changes=lambda ep, start: changes.get(ep, []),
+            pages=lambda ep: [],
+            open_orders=read_open,
+        )
+        self.e.sync()
+        return self.e.report(now().astimezone(TZ).date())
+
+    def test_report_open_order_partial_then_closed(self):
+        at = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        self.t = stamp(at)
+        order = self.order(totalValueRounded=100, currency="PLN", _branchId=5)
+        part = self.log("SALE", 30, _orderId=1, _branchId=5, currency="PLN")
+        with patch("alerty.now", return_value=at):
+            report = self.sync_report([order])
+            self.assertIn("Płatności netto wg logów: 0.00 zł", report)
+            self.assertIn("Otwarte rachunki: 100.00 zł", report)
+            self.assertIn("Razem z otwartymi: 100.00 zł", report)
+            partial = {**order, "flags": 1 << 6}
+            report = self.sync_report([partial], **{"money-logs": [part]})
+            self.assertIn("Płatności netto wg logów: 30.00 zł", report)
+            self.assertIn("Otwarte rachunki: 70.00 zł", report)
+            self.assertIn("Razem z otwartymi: 100.00 zł", report)
+        with patch("alerty.now", return_value=at + timedelta(seconds=60)):
+            finished = {**order, "paid": True, "completed": stamp(now()), "versionDate": stamp(now())}
+            final = {**part, "id": 4, "amount": 70}
+            # The order update can arrive before the last payment log.
+            report = self.sync_report([partial], orders=[finished])
+            self.assertIn("Otwarte rachunki: 0.00 zł", report)
+            report = self.sync_report([], **{"money-logs": [final]})
+            self.assertIn("Płatności netto wg logów: 100.00 zł", report)
+            self.assertIn("Otwarte rachunki: 0.00 zł", report)
+            self.assertIn("Razem z otwartymi: 100.00 zł", report)
+
+    def test_report_open_orders_full_snapshot_includes_yesterday_and_excludes_voids(self):
+        at = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        self.t = stamp(at)
+        yesterday = self.order(totalValueRounded=45)
+        yesterday["created"] = stamp(at - timedelta(days=1))
+        canceled = {**yesterday, "id": 2, "canceledDate": self.t}
+        merged = {**yesterday, "id": 3, "flags": 1 << 4}
+        partial_void = {**yesterday, "id": 4, "flags": 1, "totalValueRounded": 15}
+        with patch("alerty.now", return_value=at):
+            report = self.sync_report([yesterday, canceled, merged, partial_void])
+            self.assertIn("Otwarte rachunki: 60.00 zł", report)
+            historical = self.e.report(at.astimezone(TZ).date() - timedelta(days=1))
+            self.assertNotIn("Otwarte rachunki", historical)
+            self.assertNotIn("Razem z otwartymi", historical)
+            self.assertNotIn("Otwarte rachunki", self.e.report(at.astimezone(TZ).date(), "kasa"))
+
+    def test_report_empty_snapshot_is_distinct_from_failed_or_stale_snapshot(self):
+        at = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        self.t = stamp(at)
+        day = at.astimezone(TZ).date()
+        with patch("alerty.now", return_value=at):
+            self.assertIn("Otwarte rachunki: dane niedostępne", self.e.report(day))
+            report = self.sync_report([])
+            self.assertIn("Otwarte rachunki: 0.00 zł", report)
+            self.assertIn("Razem z otwartymi: 0.00 zł", report)
+            with patch("alerty.now", return_value=at + timedelta(hours=2)):
+                self.assertIn("Otwarte rachunki: dane niedostępne", self.e.report(day))
+            log = self.log("SALE", 21, _orderId=1)
+            report = self.sync_report(OSError(), **{"money-logs": [log]})
+            self.assertIn("Płatności netto wg logów: 21.00 zł", report)
+            self.assertIn("Otwarte rachunki: dane niedostępne", report)
+            self.assertIn("Razem z otwartymi: dane niedostępne", report)
+
+    def test_report_open_order_requires_reconcilable_partial_payment(self):
+        at = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        self.t = stamp(at)
+        order = {**self.order(totalValueRounded=100, _branchId=5), "flags": 1 << 6}
+        with patch("alerty.now", return_value=at):
+            self.assertIn("Otwarte rachunki: dane niedostępne", self.sync_report([order]))
+            payment = self.log("SALE", 30, _orderId=1, _branchId=6)
+            report = self.sync_report([order], **{"money-logs": [payment]})
+            self.assertIn("Otwarte rachunki: dane niedostępne", report)
+            refund = self.log("REFUND", 5, _orderId=1, _branchId=5)
+            payment.update(id=4, _branchId=5)
+            report = self.sync_report([order], **{"money-logs": [payment, refund]})
+            self.assertIn("Płatności netto wg logów: 25.00 zł", report)
+            self.assertIn("Otwarte rachunki: 75.00 zł", report)
+            self.assertIn("Razem z otwartymi: 100.00 zł", report)
+
+    def test_report_does_not_add_different_currencies(self):
+        at = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        self.t = stamp(at)
+        order = self.order(totalValueRounded=100, currency="PLN")
+        payment = self.log("SALE", 30, _orderId=9, currency="EUR")
+        with patch("alerty.now", return_value=at):
+            report = self.sync_report([order], **{"money-logs": [payment]})
+            self.assertIn("Otwarte rachunki: 100.00 zł", report)
+            self.assertIn("Razem z otwartymi: dane niedostępne", report)
+
+    def test_open_orders_rejects_null_response(self):
+        api = Dotypos(self.c)
+        api.get = lambda *args, **kwargs: None
+        with self.assertRaises(ValueError):
+            api.open_orders()
+
+    def test_open_orders_uses_named_filter_and_does_not_ignore_404(self):
+        api = Dotypos(self.c)
+        calls = []
+
+        def get(endpoint, params, missing):
+            calls.append((endpoint, params, missing))
+            if params["page"] == 2:
+                raise urllib.error.HTTPError("", 404, "Not Found", None, None)
+            return {"data": [{}] * 100}
+
+        api.get = get
+        with self.assertRaises(urllib.error.HTTPError):
+            api.open_orders()
+        self.assertEqual(calls, [
+            ("orders", {"namedFilter": "openOrders", "page": 1, "limit": 100}, False),
+            ("orders", {"namedFilter": "openOrders", "page": 2, "limit": 100}, False),
+        ])
+
     def test_group_command(self):
         self.c.chat="-100123"
         self.c.users=set()
